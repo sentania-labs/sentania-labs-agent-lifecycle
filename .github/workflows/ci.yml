@@ -15,6 +15,9 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      ROUTING_DIR: "${{ github.workspace }}/ci/paired"
+      PYTHONPATH: "${{ github.workspace }}:${{ github.workspace }}/ci/paired"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,8 +29,21 @@ jobs:
       - name: Install PyYAML
         run: '"$RUNNER_TEMP/venv/bin/python" -m pip install --only-binary=:all: PyYAML==6.0.2'
 
+      - name: Verify paired routing snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ROUTING_DIR" == "$GITHUB_WORKSPACE/ci/paired" ]]
+          [[ "$PYTHONPATH" == "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/ci/paired" ]]
+          sha256sum --check --strict ci/paired/SHA256SUMS
+          "$RUNNER_TEMP/venv/bin/python" -B ci/paired/verify.py
+          "$RUNNER_TEMP/venv/bin/python" -B -c 'import pathlib, routing, sys; root = pathlib.Path(sys.argv[1]).resolve(); assert pathlib.Path(routing.__file__).resolve().is_relative_to(root / "routing")' "$ROUTING_DIR"
+
       # Fake Core only: no real hc. The unit file is checked with
-      # `systemd-analyze verify`, which starts nothing; that test skips itself
-      # if the tool is missing or cannot initialize.
-      - name: Test
-        run: '"$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -v'
+      # `systemd-analyze verify`, which starts nothing. Only explicitly opt-in
+      # private pickup proofs are excluded; any skipped required test fails.
+      - name: Required tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/venv/bin/python" -B tests/run_required.py -v
