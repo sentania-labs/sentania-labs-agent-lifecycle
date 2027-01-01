@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from .adapters import ADAPTERS
 from .herdr import CoreError, CoreUnavailable, NotStarted
 from .process import Processes, Unsupported
+from .supervision import Denied, Supervisor  # noqa: F401 (Denied is public here)
 
 ROLE_LABEL = "role"
 SPACE_LABEL = "herdr.space"
@@ -59,6 +60,7 @@ ACTIONS = {
     "migrated": "the stop was carried over; run start when ready",
     "migrate-refused": "an instance is still owned; end it, reconcile or release first",
     "core-down": "check Herdr Core; nothing was changed",
+    "escalated": "a wake was missed or could not be delivered; check the named roles",
 }
 ATTENTION = frozenset(
     {
@@ -116,7 +118,7 @@ def _binding(role):
     return {"space": role.space, "tab": role.tab, "cwd": role.cwd, "harness": role.harness}
 
 
-class Manager:
+class Manager(Supervisor):
     def __init__(
         self,
         roles,
@@ -127,7 +129,14 @@ class Manager:
         clock=time.time,
         jitter=random.random,
         dry_run=False,
+        broker=None,
+        verify_evidence=None,
     ):
+        self.broker = broker
+        self.verify_evidence = verify_evidence
+        self.instance_id = str(uuid.uuid4())
+        self.sequence = 0
+        self.statuses = {}
         self.roles = roles
         self.store = store
         self.core = core
@@ -140,7 +149,12 @@ class Manager:
     # Operations
 
     def reconcile(self, only=None):
-        return self._locked(lambda: self._pass(only))
+        def operation():
+            # Only a complete, successful, real sweep supervises or counts.
+            if self._pass(only) and not only and not self.dry_run:
+                self._supervise()
+
+        return self._locked(operation)
 
     def start(self, name, new_conversation=False):
         role = self.roles[name]
@@ -255,6 +269,7 @@ class Manager:
         self.events = []
         self.planned = []
         self.results = {}
+        self.statuses = {}
         operation()
         self._save()
         return {
@@ -297,6 +312,7 @@ class Manager:
                 self._orphan(name, self.state["roles"][name], live, finished)
         for name in names:
             self._reconcile_role(self.roles[name], self._record(name), live, finished)
+        return True
 
     def _reconcile_role(self, role, record, live, finished):
         now = self.clock()
@@ -468,6 +484,7 @@ class Manager:
             return
         if now - launch["verified_at"] >= self.policy.healthy_after:
             record["failures"] = 0
+        self.statuses[role.name] = terminal.status
         # Only explicit harness reports count. Silence or a long turn is not a stall.
         if terminal.status in ("blocked", "error"):
             condition = terminal.status

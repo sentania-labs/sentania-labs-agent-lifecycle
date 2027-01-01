@@ -256,30 +256,39 @@ class Store:
             raise StateError("state directory or lock was replaced")
 
     def load(self):
-        directory = self._open_directory(create=False)
-        if directory is None:
+        data = self.read_document("state.json")
+        if data is None:
             return empty()
-        try:
-            try:
-                fd = self._open_file(directory, "state.json", os.O_RDONLY)
-            except FileNotFoundError:
-                return empty()
-            with os.fdopen(fd, encoding="utf-8") as handle:
-                data = json.load(
-                    handle, object_pairs_hook=_unique, parse_constant=_reject_constant
-                )
-        except (OSError, ValueError, RecursionError):
-            raise StateError(f"cannot read {self.path}") from None
-        finally:
-            os.close(directory)
         validate(data)
         return data
 
+    def read_document(self, name):
+        """The parsed private JSON file, or None if it does not exist."""
+        directory = self._open_directory(create=False)
+        if directory is None:
+            return None
+        try:
+            try:
+                fd = self._open_file(directory, name, os.O_RDONLY)
+            except FileNotFoundError:
+                return None
+            with os.fdopen(fd, encoding="utf-8") as handle:
+                return json.load(
+                    handle, object_pairs_hook=_unique, parse_constant=_reject_constant
+                )
+        except (OSError, ValueError, RecursionError):
+            raise StateError(f"cannot read {os.path.join(self.directory, name)}") from None
+        finally:
+            os.close(directory)
+
     def save(self, data):
         validate(data)
+        self.write_document("state.json", data)
+
+    def write_document(self, name, data):
         self.assert_held()
         directory = self._held[0]
-        temporary = f"state.json.{uuid.uuid4().hex}.tmp"
+        temporary = f"{name}.{uuid.uuid4().hex}.tmp"
         try:
             fd = os.open(
                 temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory
@@ -290,7 +299,7 @@ class Store:
                     json.dump(data, handle, indent=1, sort_keys=True, allow_nan=False)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(temporary, "state.json", src_dir_fd=directory, dst_dir_fd=directory)
+                os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
                 os.fsync(directory)
             finally:
                 with contextlib.suppress(FileNotFoundError):
