@@ -4,26 +4,32 @@ hc 0.1.23 cannot fence terminal.send, so nothing here uses it. With no waker,
 work stays in the inbox and one escalation says the wake is unsupported.
 
 CodexAppServerWake is a CANDIDATE, off by default and exercised only against
-fixtures. The client it expects has not been checked against a real app server:
+fixtures. The client it expects:
 
     version() -> str
     atomic_guard = True
+    hold(thread_id) -> context manager
     thread_state(thread_id) -> {"threadId","generation","exclusive",
                                 "activeTurnId","pendingPrompt","draft"}
     turn_start(thread_id, text, guard)
     turn_steer(thread_id, expected_turn_id, text, guard)
     raise Refused only when nothing was or will be executed
 
-`atomic_guard` promises that, in one step with dispatch, the client raises
-Refused unless every field of `guard` still holds. Reading thread_state first
-is not that. The app-server turn/start has no such precondition that we know
-of, so a real client does not qualify and every wake is unsupported.
+`atomic_guard` promises that while `hold` is held no one else changes the
+session's prompt or draft state, and that dispatch raises Refused unless every
+field of `guard` still holds. A client without both is unsupported. The
+app-server protocol has no such precondition on turn/start, so only a client
+that is the server's sole channel qualifies (see launcher.AppServerChannel).
+
+One gate per recipient covers everything from the last check to the send, and
+every rebind takes the same gate.
 
 `eligible(key, recipient)` says the announced work is still waiting. Without
 it nothing is sent.
 """
 
 import sqlite3
+import threading
 
 TEXT = "Routed work is waiting in your inbox."
 WOKEN = ("sent", "duplicate")
@@ -33,6 +39,18 @@ class Refused(Exception):
     pass
 
 
+class Gates:
+    """One reentrant lock per recipient. A dispatch and a rebind never overlap."""
+
+    def __init__(self):
+        self._mutex = threading.Lock()
+        self._gates = {}
+
+    def __call__(self, name):
+        with self._mutex:
+            return self._gates.setdefault(name, threading.RLock())
+
+
 class CodexAppServerWake:
     def __init__(self, client, path, pinned_version, enabled=False, eligible=None):
         self.eligible = eligible
@@ -40,6 +58,8 @@ class CodexAppServerWake:
         self.pinned_version = pinned_version
         self.enabled = enabled is True
         self.sessions = {}
+        self.gates = Gates()  # the host replaces this with its bindings' gates
+        self._binding = threading.Lock()
         self.db = sqlite3.connect(path)
         with self.db:
             self.db.execute(
@@ -49,15 +69,58 @@ class CodexAppServerWake:
 
     def bind(self, recipient, thread_id, generation):
         """Host only. One thread belongs to one recipient."""
-        if any(
-            other != recipient and session[0] == thread_id
-            for other, session in self.sessions.items()
-        ):
-            raise ValueError("thread already bound")
-        self.sessions[recipient] = (thread_id, generation)
+        with self.gates(recipient), self._binding:
+            if any(
+                other != recipient and session[0] == thread_id
+                for other, session in self.sessions.items()
+            ):
+                raise ValueError("thread already bound")
+            self.sessions[recipient] = (thread_id, generation)
 
     def wake(self, key, recipient, generation):
         """sent, duplicate, deferred, stale, obsolete, unsupported or uncertain."""
+        with self.gates(recipient):
+            return self._wake(key, recipient, generation)
+
+    def handover(self, recipient):
+        """Move notifications that certainly never ran to the recipient's new session.
+
+        Only a role's own notifications move, and only when the new session is
+        eligible for them now. An assignment belongs to the process it was
+        dispatched to, and anything claimed may have run: neither moves.
+        """
+        moved = []
+        with self.gates(recipient):
+            session = self.sessions.get(recipient)
+            if not session:
+                return moved
+            thread, generation = session[0], repr(session[1])
+            rows = self.db.execute(
+                "SELECT key FROM wakes WHERE recipient=? AND status='pending'"
+                " AND (thread!=? OR generation!=?) ORDER BY key",
+                (recipient, thread, generation),
+            ).fetchall()
+            for (key,) in rows:
+                if not key.startswith("escalation:"):
+                    continue
+                if self._asks(key, recipient) is not True:
+                    continue
+                with self.db:
+                    if self.db.execute(
+                        "UPDATE wakes SET thread=?, generation=?"
+                        " WHERE key=? AND recipient=? AND status='pending'",
+                        (thread, generation, key, recipient),
+                    ).rowcount:
+                        moved.append(key)
+        return moved
+
+    def _asks(self, key, recipient):
+        try:
+            return self.eligible(key, recipient)
+        except Exception:
+            return None  # unknown: keep it, send nothing
+
+    def _wake(self, key, recipient, generation):
         row = self._row(key)
         session = self.sessions.get(recipient)
         if row:
@@ -74,11 +137,22 @@ class CodexAppServerWake:
             or not session
             or self.eligible is None
             or getattr(self.client, "atomic_guard", False) is not True
+            or not callable(getattr(self.client, "hold", None))
         ):
             return "unsupported"
         thread, bound = session
         if generation is None or generation != bound:
             return "stale"
+        try:
+            held = self.client.hold(thread)
+        except Exception:
+            return "unsupported"
+        with held:
+            return self._dispatch(key, recipient, generation, session)
+
+    def _dispatch(self, key, recipient, generation, session):
+        """The caller holds the recipient's gate and the client's."""
+        thread = session[0]
         try:
             if self.client.version() != self.pinned_version:
                 return "unsupported"
@@ -94,10 +168,7 @@ class CodexAppServerWake:
         if self.sessions.get(recipient) != session:  # rebound while we looked
             return "stale"
         identity = (recipient, thread, repr(generation))
-        try:
-            waiting = self.eligible(key, recipient)
-        except Exception:
-            waiting = None  # unknown: keep it, send nothing
+        waiting = self._asks(key, recipient)
         if waiting is False:
             self._retire(key, identity)
             return "obsolete"
@@ -109,6 +180,13 @@ class CodexAppServerWake:
         # Durable and exclusive first: one caller, once, even after a crash.
         if not self._claim(key, identity):
             return self._standing(key, identity)
+        # The gate stops other threads, not code re-entering on this one.
+        if (
+            self.sessions.get(recipient) != session
+            or self._asks(key, recipient) is not True
+        ):
+            self._settle(key, identity, "pending")  # certainly never sent
+            return "deferred"
         guard = {
             "threadId": thread,
             "generation": generation,

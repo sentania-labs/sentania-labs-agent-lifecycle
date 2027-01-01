@@ -5,6 +5,7 @@ Synthetic tokens and processes, fake transport. Where the stated router contract
 is silent, an assertion is marked ASSUMES and may need correcting, not the broker.
 """
 
+import contextlib
 import importlib.util
 import os
 import sys
@@ -35,7 +36,12 @@ class Identity:
 
     def issue(self, name, expires=10**9):
         credential = f"cred-{len(self.issued)}"
-        self.issued[credential] = {"name": name, "expires": expires, **self.processes[name]}
+        self.issued[credential] = {
+            "name": name,
+            "expires": expires,
+            "binding": self.binding(name),
+            **self.processes[name],
+        }
         return credential
 
     def authenticate(self, credential):
@@ -43,6 +49,12 @@ class Identity:
 
     def current(self, name):
         return self.processes.get(name)
+
+    def binding(self, name):
+        return self.processes.get(name, {}).get("start")
+
+    def guard(self, name):
+        return contextlib.nullcontext()
 
 
 class Transport:
@@ -791,6 +803,10 @@ class Routing(unittest.TestCase):
         before = self.view(task_id)
         self.restart()
         self.assertEqual(self.view(task_id), before)
+        self.broker.pump()  # the ready was the old broker's
+        self.assertEqual(self.transport.sent, [])
+        self.assertEqual(self.view(task_id), before)
+        self.broker.ready(self.cred("ann"))
         self.broker.pump()
         self.assertEqual(len(self.transport.sent), 1)
         sent = self.view(task_id)

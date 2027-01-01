@@ -1,10 +1,12 @@
 """The trusted service with synthetic processes and disposable databases."""
 
+import contextlib
 import hashlib
 import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 
 from agent_lifecycle.process import Info
@@ -62,6 +64,9 @@ class LeadSession:
 
     def version(self):
         return "pinned"
+
+    def hold(self, thread):
+        return contextlib.nullcontext()
 
     def thread_state(self, thread):
         return {
@@ -348,6 +353,9 @@ class ServiceTest(unittest.TestCase):
 
             def version(self):
                 return "pinned"
+
+            def hold(self, thread):
+                return contextlib.nullcontext()
 
             def thread_state(self, thread):
                 return {
@@ -720,8 +728,99 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(list(self.waker.recheck().values()), ["deferred"])
         self.assertEqual(self.session.calls, [])
         self.host.identity.bind("ann", UID, process(102, 3), 60)
+        self.assertEqual(list(self.waker.recheck().values()), ["deferred"])
+        self.ok(self.worker, "ready")  # a new binding needs a fresh ready
         self.assertEqual(list(self.waker.recheck().values()), ["sent"])
         self.assertEqual(self.session.calls, ["th-ann"])
+
+    def swap_after_claim(self, mutate):
+        claim = self.waker._claim
+
+        def swapped(*args):
+            won = claim(*args)
+            self.waker._claim = claim  # once
+            mutate()
+            return won
+
+        self.waker._claim = swapped
+
+    def record_targets(self):
+        """At each turn: was the session's process still the bound one?"""
+        targets = []
+        self.session.turn_start = lambda thread, text, guard: targets.append(
+            self.host.identity.current("boss") == self.session.generation
+        )
+        return targets
+
+    def other_thread_rebinds(self):
+        self.procs.table[104] = (7, UID, {})
+        other = threading.Thread(
+            target=self.host.identity.bind,
+            args=("boss", UID, process(104, 7), 60),
+        )
+        self.addCleanup(other.join, 5)
+
+        def mutate():
+            other.start()
+            other.join(0.3)
+            self.assertTrue(other.is_alive())  # held off until the send is over
+
+        self.swap_after_claim(mutate)
+
+    def first_send(self):
+        self.session = LeadSession()
+        self.restart(worker_start=3)
+        self.ready_with_two_pending()
+        self.session.draft = False
+        return self.record_targets()
+
+    def test_rebind_after_the_first_claim_waits_for_the_send(self):
+        targets = self.first_send()
+        self.other_thread_rebinds()
+        self.broker.pump()
+        self.assertTrue(targets)
+        self.assertTrue(all(targets), targets)
+
+    def test_rebind_after_a_retry_claim_waits_for_the_send(self):
+        self.two_deferred_wakes()
+        targets = self.record_targets()
+        self.other_thread_rebinds()
+        self.waker.recheck()
+        self.assertTrue(targets)
+        self.assertTrue(all(targets), targets)
+
+    def test_reentrant_swap_after_the_first_claim_sends_nothing(self):
+        targets = self.first_send()
+        self.swap_after_claim(self.replace_lead)
+        self.broker.pump()
+        self.assertEqual(targets, [])
+
+    def test_reentrant_swap_after_a_retry_claim_sends_nothing(self):
+        self.two_deferred_wakes()
+        targets = self.record_targets()
+        self.swap_after_claim(self.replace_lead)
+        self.waker.recheck()
+        self.assertEqual(targets, [])
+
+    def test_restarted_broker_dispatches_only_after_a_fresh_ready(self):
+        task = self.opened()
+        self.ok(
+            self.lead, "authorize", task_id=task, revision=self.revision(task), note="ok"
+        )
+        self.ok(
+            self.lead, "assign", task_id=task, revision=self.revision(task), assignee="ann"
+        )
+        self.ok(self.worker, "ready")
+        self.restart(worker_start=3)
+        before = self.router.show(task)
+        for _ in range(4):
+            self.broker.pump()
+        self.assertEqual(self.router.show(task)["attempts"], before["attempts"])
+        self.ok(self.worker, "ready")
+        self.broker.pump()
+        self.broker.pump()
+        shown = self.router.show(task)
+        self.assertEqual((shown["state"], len(shown["attempts"])), ("delivered", 1))
 
     def test_inbox_belongs_to_the_accountable_lead_only(self):
         task, attempt = self.dispatched()

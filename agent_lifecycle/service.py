@@ -17,6 +17,7 @@ import os
 import socket
 import stat
 import struct
+import threading
 
 from .routing_broker import (
     DispatchStore,
@@ -26,7 +27,7 @@ from .routing_broker import (
     dispatched_process,
 )
 from .supervision import Denied
-from .wake import WakingTransport
+from .wake import Gates, WakingTransport
 
 LIMIT = 65536
 
@@ -99,20 +100,27 @@ class ProcessBindings:
         self.clock = clock
         self._bound = {}
         self._bindings = 0  # numbers each bind, so a rebinding is never the old one
+        self.gates = Gates()
+        self._mutex = threading.Lock()
+
+    def guard(self, name):
+        """Held across a send to `name`, so its binding cannot change under it."""
+        return self.gates(name)
 
     def bind(self, name, uid, process, ttl):
         if uid in (0, os.getuid()):  # it could open the databases itself
             raise Denied("shared-uid")
         process = {key: process[key] for key in ("boot", "pid", "start")}
-        if self.procs.alive(process) is not True:
-            raise Denied("not-running")
-        if any(
-            other != name and bound[1] == process
-            for other, bound in self._bound.items()
-        ):
-            raise Denied("shared-process")
-        self._bindings += 1
-        self._bound[name] = (uid, process, self.clock() + ttl, self._bindings)
+        with self.guard(name), self._mutex:
+            if self.procs.alive(process) is not True:
+                raise Denied("not-running")
+            if any(
+                other != name and bound[1] == process
+                for other, bound in self._bound.items()
+            ):
+                raise Denied("shared-process")
+            self._bindings += 1
+            self._bound[name] = (uid, process, self.clock() + ttl, self._bindings)
 
     def binding(self, name):
         """Which bind of this name is in force, or None."""
@@ -120,7 +128,8 @@ class ProcessBindings:
         return bound[3] if bound else None
 
     def unbind(self, name):
-        self._bound.pop(name, None)
+        with self.guard(name), self._mutex:
+            self._bound.pop(name, None)
 
     def authenticate(self, peer):
         if type(peer) is not Peer:
@@ -133,7 +142,9 @@ class ProcessBindings:
         if info is None or info.uid != peer.uid:
             return None
         process = {"boot": boot, "pid": peer.pid, "start": info.start}
-        for name, (uid, bound, expires, binding) in self._bound.items():
+        with self._mutex:
+            entries = list(self._bound.items())
+        for name, (uid, bound, expires, binding) in entries:
             if uid == peer.uid and bound == process:
                 return {"name": name, **process, "expires": expires, "binding": binding}
         return None
@@ -283,6 +294,7 @@ class Host:
         self.waker = waker
         if waker is not None:  # asked again before every send, retries included
             waker.eligible = self._wake_eligible
+            waker.gates = self.identity.gates
         self.dispatches = DispatchStore(self.databases.path("dispatch.db"))
         self.router.process_check = dispatched_process(self.identity, self.dispatches)
         for name in ("tasks.db", "dispatch.db"):

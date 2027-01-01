@@ -1,5 +1,6 @@
 """The candidate wake and the metrics export, against fixtures only."""
 
+import contextlib
 import json
 import os
 import tempfile
@@ -30,6 +31,9 @@ class Client:
 
     def version(self):
         return "pinned"
+
+    def hold(self, thread):
+        return contextlib.nullcontext()
 
     def thread_state(self, thread):
         return dict(self.state)
@@ -200,6 +204,11 @@ class WakeTest(unittest.TestCase):
 
     def test_without_an_atomic_guard_nothing_is_sent(self):
         self.client.atomic_guard = False
+        self.assertEqual(self.wake.wake("k", "lead", "g1"), "unsupported")
+        self.assertEqual(self.client.calls, [])
+
+    def test_a_client_that_cannot_be_held_is_unsupported(self):
+        self.client.hold = None
         self.assertEqual(self.wake.wake("k", "lead", "g1"), "unsupported")
         self.assertEqual(self.client.calls, [])
 

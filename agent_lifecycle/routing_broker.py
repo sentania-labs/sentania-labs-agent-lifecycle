@@ -10,6 +10,7 @@ nothing here is atomic across processes.
     identity.authenticate(credential) -> {"name","boot","pid","start","expires"}
     identity.current(name)            -> {"boot","pid","start"} of the live one
     identity.binding(name)            -> the "binding" authenticate gave, while in force
+    identity.guard(name)              -> context manager that holds off a rebinding
     verify(task_id, attempt_id, revision, evidence) -> True if independently checked
     verifier(context, evidence) -> True; the same check, made by the router itself
 
@@ -283,24 +284,34 @@ class RoutingBroker:
         self.__verify = verify
         self.__clock = clock
         self.__dispatches = dispatches
-        # Lead name -> the authenticated identity that said ready. Memory only: a
-        # restarted broker notifies no lead until it says so again.
+        # Agent name -> the authenticated identity that said ready. Memory only: a
+        # restarted broker sends nothing to anyone until they say so again.
         self.__ready = {}
 
     # Host only
 
     def pump(self):
         """Deliver what is due and record what is overdue. Never replays itself."""
+        # An idle signal from a process no longer vouched for claims nothing.
+        for _, workers in self.__teams.values():
+            for name in workers:
+                if name in self.__tokens and not self.still_ready(name):
+                    with contextlib.suppress(Denied):
+                        self.__routed("withdraw_idle", self.__tokens[name])
         self.__router.tick(_Guard(self.__dispatch))
         self.__router.sweep()
 
     def __dispatch(self, recipient, envelope):
+        with self.__identity.guard(recipient):
+            return self.__guarded(recipient, envelope)
+
+    def __guarded(self, recipient, envelope):
         from routing import Fenced, NotDelivered
 
         if envelope.get("type") != "assignment":
             if recipient not in {lead for lead, _ in self.__teams.values()}:
                 raise NotDelivered("refused by broker")
-            if not self.lead_still_ready(recipient):
+            if not self.still_ready(recipient):
                 # Fenced: it stays pending and uses no retry.
                 raise Fenced("the lead is not ready")
             return self.__transport.send(recipient, envelope)
@@ -315,9 +326,12 @@ class RoutingBroker:
             or recipient not in team[1]
             or recipient != task["assignee"]
             or attempt != task["attempt_id"]
-            # Durable before the send, so an uncertain one stays bound.
-            or not self.__dispatches.record(task_id, attempt, recipient, current)
         ):
+            raise NotDelivered("refused by broker")
+        if not self.still_ready(recipient):
+            raise Fenced("the worker is not ready")
+        # Durable before the send, so an uncertain one stays bound.
+        if not self.__dispatches.record(task_id, attempt, recipient, current):
             raise NotDelivered("refused by broker")
         try:
             return self.__transport.send(recipient, envelope)
@@ -325,7 +339,7 @@ class RoutingBroker:
             self.__dispatches.retire(task_id, attempt)
             raise
 
-    def lead_still_ready(self, name):
+    def still_ready(self, name):
         """Host only. The binding that said ready is in force, alive and in lease."""
         seen = self.__ready.get(name)
         if not seen:
@@ -338,22 +352,26 @@ class RoutingBroker:
             and self.__identity.binding(name) == seen["binding"]
         ):
             return True
-        del self.__ready[name]  # only a fresh ready restores it
+        self.__ready.pop(name, None)  # only a fresh ready restores it
         return False
 
     def wake_allowed(self, key, recipient, generation):
         """Host only. May this wake reach a session bound to process `generation`?
 
-        It must be the process bound now: for a notification the one that said
-        ready, for an assignment the one the attempt was dispatched to.
+        It must be the process bound now and the one that said ready; for an
+        assignment, also the one the attempt was dispatched to.
         """
         current = self.__identity.current(recipient)
         if not current or generation != {name: current[name] for name in GENERATION}:
             return False
         kind, _, rest = key.partition(":")
         if kind == "escalation":
-            return self.lead_still_ready(recipient)
-        return kind == "assign" and self.__dispatches.went_to(rest, recipient, current)
+            return self.still_ready(recipient)
+        return (
+            kind == "assign"
+            and self.still_ready(recipient)
+            and self.__dispatches.went_to(rest, recipient, current)
+        )
 
     # Agent operations
 
@@ -395,7 +413,9 @@ class RoutingBroker:
             self.__routed("lead_ready", self.__tokens[name])
             self.__ready[name] = self.__identity.authenticate(credential)
         elif any(name in workers for _, workers in self.__teams.values()):
+            self.__ready.pop(name, None)
             self.__router.set_status(self.__tokens[name], "idle")
+            self.__ready[name] = self.__identity.authenticate(credential)
         else:
             raise Denied("unrelated")
 

@@ -14,6 +14,7 @@ import select
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from agent_lifecycle.process import Processes
@@ -79,9 +80,20 @@ class Client:
 
     def __init__(self, lead, version):
         self.lead, self._version = lead, version
+        # Held by the waker from its state read through dispatch, and by the one
+        # path that changes draft or prompt. The launcher's single command loop
+        # then orders that change wholly before or after the turn.
+        self.lock = threading.RLock()
 
     def version(self):
         return self._version
+
+    def hold(self, thread_id):
+        return self.lock
+
+    def set_held(self, draft=False, prompt=False):
+        with self.lock:
+            self.lead.call("hold", draft=draft, prompt=prompt)
 
     def thread_state(self, thread_id):
         return self.lead.call("state")
@@ -308,7 +320,7 @@ def turn_proof(world, lead, worker, thread, mode, code):
     world.waker.bind("boss", thread, generation)
     resting = lead.call("state")
     check(resting["activeTurnId"] is None and resting["exclusive"], "lead is not resting")
-    lead.call("hold", draft=True)
+    world.client.set_held(draft=True)
     lead.ok("ready")
     world.host.broker.pump()
     rows = world.waker.db.execute("SELECT key, status FROM wakes").fetchall()
@@ -316,10 +328,10 @@ def turn_proof(world, lead, worker, thread, mode, code):
     key = rows[0][0]
     refusals = {"draft": "deferred"}
 
-    lead.call("hold", prompt=True)
+    world.client.set_held(prompt=True)
     refusals["held_prompt"] = world.waker.recheck()[key]
     check(refusals["held_prompt"] == "deferred", "a held prompt did not defer")
-    lead.call("hold")
+    world.client.set_held()
     stale = {**generation, "start": generation["start"] + 1}
     refusals["stale_generation"] = world.waker.wake(key, "boss", stale)
     world.waker.bind("boss", "another-thread", generation)
@@ -332,12 +344,12 @@ def turn_proof(world, lead, worker, thread, mode, code):
     # The state changes between the read and the dispatch: the launcher refuses.
     guard = lead.call("state")
     for changed in ({"draft": True}, {"prompt": True}):
-        lead.call("hold", **changed)
+        world.client.set_held(**changed)
         check(
             lead.call("turn_start", thread=thread, text=TEXT, guard=guard)["refused"],
             f"guard did not refuse {changed}",
         )
-    lead.call("hold")
+    world.client.set_held()
     for name, target, bad in (
         ("swap", "another-thread", guard),
         ("stale", thread, {**guard, "generation": stale}),

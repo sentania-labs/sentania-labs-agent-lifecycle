@@ -1,18 +1,21 @@
 # Isolated pickup proofs
 
-**Disabled baseline.** The private tests now use broker operations for inbox
-and lead readiness. A separate forced process replacement after the durable
-wake claim allowed a turn on the old session. Before activation the launcher
-must enforce current recipient identity atomically with dispatch. Worker
-readiness also needs to expire on lease loss, restart and replacement.
+**Disabled baseline.** The private tests use broker operations for inbox and
+readiness. A forced process replacement after the durable wake claim once allowed
+a turn on the old session; a per-role gate now spans the last check and the send,
+and worker readiness expires like a lead's. The corrected gate blocked the forced replacement.
 
-Two consecutive disposable runs passed all three tests. Each run recorded
+`tests.test_three_uid` runs in the same container and needs no codex. It covers
+`agent_lifecycle.launcher` with a scripted app-server; its host is the root
+process, not a separate broker uid.
+
+All four opt-in tests passed in a disposable container. The three pickup tests recorded
 32 access denials across the three tests. An independent check of /proc after
 each suite found zero processes under the three test UIDs, including zombies.
 The scripted tool path picked up once. Text alone left the incident open.
 A new process reading the wake ledger classified both turn replays as duplicates.
 
-The runs used this lifecycle revision, routing 8638918, Codex CLI 0.180.0 and the local
+The runs used this lifecycle revision, routing 167f9b9, Codex CLI 0.180.0 and the local
 Python 3.12 slim image
 `sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`.
 The launcher now enters a shared working directory before dropping privileges

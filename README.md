@@ -209,10 +209,25 @@ Check each against a disposable Core before relying on the manager.
 - A bound lead uses `ready` to receive notifications and `inbox` to list its role's open
   incidents: incident, task and attempt identifiers and `pickable`. Reading consumes
   nothing and approves nothing.
-- A lead's `ready` holds only for that binding, process and lease, in the running broker.
-  After an unbind, rebind, expiry or restart, notifications stay pending until it says
-  `ready` again. A deferred wake for a notification is checked the same way on every retry,
-  and only when the waker was given to `Host`.
+- A `ready`, from a lead or a worker, holds only for that binding, process and lease, in
+  the running broker. After an unbind, rebind, expiry or restart, notifications and
+  assignments wait until it says `ready` again. A deferred wake is checked the same way on
+  every retry, and only when the waker was given to `Host`.
+- One gate per role is held from the last check through the send. Bind, unbind, session
+  binding and draft changes take the same gate. Router decisions (cancel, authorize) do not.
+- `launcher.Launcher` spawns a role's app-server under its own uid over a socket pair and is
+  its only client. It binds the kernel's process identity, refuses a second live process per
+  role or uid, answers no server request, steers no active turn and keeps the draft on disk.
+  The launch intent is saved before the spawn; if the host dies before recording the
+  process, that role and uid are refused until `release(role, confirm_terminated=True)`.
+  Incomplete input from the server defers any send.
+- `Launcher.recheck` moves a role's never-sent notifications to its new session once that
+  session is ready. Assignments and anything claimed are never moved or replayed.
+- The launcher tests use a scripted app-server. A separate private Codex 0.180.0
+  run with a scripted provider verified draft deferral and an unanswered approval.
+  A real app-server does not itself call the broker and its tool subprocesses are refused,
+  so it cannot yet say `ready`: nothing is dispatched to it. Terminal UI drafts are
+  invisible, so that transport is unsupported. Held prompts end with the host process.
 - Such a waker's session must be bound with the agent's process generation
   (`identity.current(name)`). It wakes nothing while another process holds the name.
 - `hc` sends are unsupported. `CodexAppServerWake` is a disabled candidate.
