@@ -127,6 +127,17 @@ class ProcessBindings:
         bound = self._bound.get(name)
         return bound[3] if bound else None
 
+    def registration(self, name):
+        """The bind in force, only while its process lives and its lease runs."""
+        bound = self._bound.get(name)
+        if (
+            not bound
+            or self.clock() >= bound[2]
+            or self.procs.alive(bound[1]) is not True
+        ):
+            return None
+        return bound[3]
+
     def unbind(self, name):
         with self.guard(name), self._mutex:
             self._bound.pop(name, None)

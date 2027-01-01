@@ -50,6 +50,10 @@ class Processes:
             argv=tuple(a.decode("utf-8", "surrogateescape") for a in argv),
         )
 
+    def credential_uid(self, pid, uid):
+        """The uid SCM_CREDENTIALS must report for `pid` bound as `uid`."""
+        return uid
+
     def alive(self, identity):
         """True, False, or None when it cannot be determined."""
         try:

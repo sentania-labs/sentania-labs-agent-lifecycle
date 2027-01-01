@@ -9,7 +9,7 @@ and worker readiness expires like a lead's. The corrected gate blocked the force
 `agent_lifecycle.launcher` with a scripted app-server; its host is the root
 process, not a separate broker uid.
 
-All four opt-in tests passed in a disposable container. The three pickup tests recorded
+All five opt-in tests passed in a disposable container. The three pickup tests recorded
 32 access denials across the three tests. An independent check of /proc after
 each suite found zero processes under the three test UIDs, including zombies.
 The scripted tool path picked up once. Text alone left the incident open.
@@ -20,6 +20,14 @@ Python 3.12 slim image
 `sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`.
 The launcher now enters a shared working directory before dropping privileges
 and waits for children to exit before checking for strays.
+
+`tests.test_native_pickup` needs codex and runs the same way. It covers the real
+`Launcher` with its native tools, host as root. The scripted provider used the
+actual inbox response for pickup. One lead process and thread signaled readiness,
+read the inbox and acknowledged the matching attempt. A stale attempt, an
+unrelated caller and duplicate pickup before and after restart were refused.
+The incident and task setup were synthetic. An independent run injected 12
+wrong thread or turn identifiers into tool calls. All were refused.
 
 **Run only in a private, disposable PID namespace**, such as the container below.
 Never use `--pid=host`, and never run it as host root, including under
@@ -81,6 +89,8 @@ run_pickup_proof() {
 
 run_pickup_proof tests.test_isolated_pickup.BrokerIsolationProof   # no codex needed
 run_pickup_proof tests.test_isolated_pickup.HarnessTurnProof
+run_pickup_proof tests.test_three_uid
+run_pickup_proof tests.test_native_pickup
 ```
 
 For the isolation proof alone, leave `bin` out of the `tar` list.

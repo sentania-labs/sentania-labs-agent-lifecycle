@@ -225,9 +225,24 @@ Check each against a disposable Core before relying on the manager.
   session is ready. Assignments and anything claimed are never moved or replayed.
 - The launcher tests use a scripted app-server. A separate private Codex 0.180.0
   run with a scripted provider verified draft deferral and an unanswered approval.
-  A real app-server does not itself call the broker and its tool subprocesses are refused,
-  so it cannot yet say `ready`: nothing is dispatched to it. Terminal UI drafts are
-  invisible, so that transport is unsupported. Held prompts end with the host process.
+  Terminal UI drafts are invisible, so that transport is unsupported. Held prompts
+  end with the host process.
+- `Launcher(tools=True)`, off by default, gives a launched agent `ready`, `inbox` and
+  `pickup` as app-server dynamic tools. Call `expose(host.serve())` before `launch`,
+  `announce(role)` once to ask for the first `ready`, and `poll()` from the broker's
+  thread. A call must come on the role's thread, in its active turn, with a new call
+  id, under the registration the host started that turn with, still in lease. A
+  rebind, even of the same process, ends the turn's authority. Everything read must
+  carry the spawned process's kernel credentials, so `argv` must be the native binary.
+  An incident attempt is picked up once; a call that was never seen to finish is
+  never run again, and an operator has to resolve that incident. Tool subprocesses
+  are still refused. `report`, `open`, `authorize`, `assign` and `close` have no tool.
+  A draft, a held or half-received prompt, or an unsolicited turn runs nothing. A
+  server request id used twice ends the channel without a reply. Only the asking
+  thread can resolve a request; a resolved call is not run, or if already running
+  is not answered.
+  The isolated test in `tests/test_native_pickup.py` passed against Codex 0.180.0
+  with a scripted provider and a synthetic incident. Production remains disabled.
 - Such a waker's session must be bound with the agent's process generation
   (`identity.current(name)`). It wakes nothing while another process holds the name.
 - `hc` sends are unsupported. `CodexAppServerWake` is a disabled candidate.

@@ -5,28 +5,39 @@ other end of a socket pair as its stdio. The generation it binds is the kernel's
 (boot, pid, start) for the child it spawned, never anything the child says.
 
 Because the launcher is the server's sole client, every turn, held prompt and
-draft passes through it under the role's gate. It answers no server request,
-steers no active turn and never starts a second process while a recorded one
-lives. A terminal UI attached to the same server, or to its own, holds drafts
-this cannot see: that transport is unsupported.
+draft passes through it under the role's gate. It answers no approval or other
+server request, steers no active turn and never starts a second process while a
+recorded one lives. A terminal UI attached to the same server, or to its own,
+holds drafts this cannot see: that transport is unsupported.
+
+With `tools=True` (off by default) the one exception is a call to its own
+`ready`, `inbox` and `pickup` tools. Every byte read must carry the spawned
+child's kernel credentials. A call is only queued while reading, and run by
+`poll`, never inside a send.
 
 A role is launched with codex app-server shapes from version 0.180, exercised
-only against a scripted stand-in (tests/scripted_app_server.py).
+by a scripted stand-in (tests/scripted_app_server.py).
 """
 
 import json
 import os
 import select
 import socket
+import struct
 import subprocess
 import threading
 import time
 
+from .service import Peer
 from .supervision import Denied
+from .tools import NAMES, READY_TEXT, SPECS, CallLedger
 from .wake import Refused
 
 STATE = "launches.json"
+LEDGER = "calls.db"
 LINE_LIMIT = 4 * 1024 * 1024
+QUEUE_LIMIT = 32
+CREDENTIALS = struct.calcsize("3i")  # pid, uid, gid
 
 
 class ChannelError(Exception):
@@ -36,8 +47,16 @@ class ChannelError(Exception):
 class AppServerChannel:
     """JSON lines over the socket pair. The caller holds the role's gate."""
 
-    def __init__(self, sock, child, process, timeout):
+    def __init__(self, sock, child, process, timeout, writer=None, binding=None):
+        """`writer` is the (pid, uid) every byte must come from; with it, tools."""
         sock.setblocking(False)
+        self.writer = writer
+        self.binding = binding  # () -> the live, in-lease registration or None
+        self.granted = None  # (turn id, registration it was started under)
+        self.calls = []  # (request id, params)
+        self.seen = set()  # every server request id, when we reply to any
+        self.origins = {}  # request id -> the thread that asked
+        self.threads = set()  # every thread the server has announced
         self.sock = sock
         self.child = child
         self.process = process
@@ -91,7 +110,7 @@ class AppServerChannel:
                 remaining = max(0, deadline - time.monotonic())
                 if not select.select([self.sock], [], [], remaining)[0]:
                     return None
-                chunk = self.sock.recv(65536)
+                chunk = self._receive()
             except (OSError, ValueError):
                 chunk = b""
             self._buffer += chunk
@@ -99,17 +118,102 @@ class AppServerChannel:
                 self.broken = True
         return None
 
+    def _receive(self):
+        """b"" ends the channel: end of input, or a writer that is not the child."""
+        if self.writer is None:
+            return self.sock.recv(65536)
+        # Room for credentials only: passed descriptors are truncated away.
+        chunk, ancillary, flags, _ = self.sock.recvmsg(
+            65536, socket.CMSG_SPACE(CREDENTIALS)
+        )
+        if not chunk:
+            return b""
+        senders = [
+            struct.unpack("3i", data[:CREDENTIALS])[:2]
+            for level, kind, data in ancillary
+            if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS
+        ]
+        if flags & socket.MSG_CTRUNC or senders != [self.writer]:
+            self._buffer = b""
+            return b""
+        return chunk
+
+    def respond(self, number, answer):
+        """The reply to one of our own tool calls. Nothing else is ever answered."""
+        if self.broken:  # the id may not be ours alone
+            return
+        result = {
+            "success": answer["ok"],
+            "contentItems": [{"type": "inputText", "text": json.dumps(answer)}],
+        }
+        try:
+            self._write({"id": number, "result": result})
+        except (Refused, ChannelError):
+            self.broken = True
+
+    def pending(self, number):
+        """Our tool call is still queued: not answered and not resolved."""
+        return any(call[0] == number for call in self.calls)
+
+    def finish_line(self):
+        """Wait out a half-received message: it may withdraw a request."""
+        deadline = time.monotonic() + self.timeout
+        while self._buffer and not self.broken and time.monotonic() < deadline:
+            message = self._read(max(0, deadline - time.monotonic()))
+            if message is not None:
+                self._handle(message)
+        if self._buffer:
+            self.broken = True
+
+    def exclusive(self):
+        return (
+            not self.broken and self.alive() and self.threads <= {self.thread}
+        )
+
     def _handle(self, message):
         method = message.get("method")
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
         if method is None:
             return
-        if "id" in message:  # a server request: it stays unanswered
-            self.prompts[message["id"]] = method
+        if "id" in message:
+            if self.writer is not None:
+                number = message["id"]
+                if type(number) not in (int, str) or number in self.seen:
+                    self.broken = True  # a reply could answer an approval
+                    return
+                self.seen.add(number)
+            self.origins[message["id"]] = (
+                params.get("threadId") or params.get("conversationId") or self.thread
+            )
+            if (
+                self.writer is not None
+                and method == "item/tool/call"
+                and params.get("namespace") is None
+                and params.get("tool") in tuple(NAMES)
+            ):
+                if len(self.calls) >= QUEUE_LIMIT:
+                    self.broken = True
+                else:
+                    self.calls.append((message["id"], params))
+                return
+            self.prompts[message["id"]] = method  # it stays unanswered
             return
         if method == "serverRequest/resolved":
-            self.prompts.pop(params.get("requestId"), None)
+            number = params.get("requestId")
+            # Only the thread that asked can withdraw it.
+            if (
+                type(number) in (int, str)
+                and number in self.origins
+                and params.get("threadId") == self.origins[number]
+            ):
+                self.prompts.pop(number, None)
+                self.calls = [call for call in self.calls if call[0] != number]
+            return
+        if method == "thread/started":
+            thread = params.get("thread")
+            if isinstance(thread, dict) and isinstance(thread.get("id"), str):
+                self.threads.add(thread["id"])
             return
         if method not in ("turn/started", "turn/completed"):
             return
@@ -152,24 +256,23 @@ class AppServerChannel:
 
     def open(self, version, cwd, approval, sandbox):
         """One initialize, one thread. Anything unexpected refuses the launch."""
-        hello = self.request(
-            "initialize",
-            {
-                "clientInfo": {
-                    "name": "agent_lifecycle",
-                    "title": "agent-lifecycle launcher",
-                    "version": "0",
-                }
-            },
-        )
+        client = {
+            "clientInfo": {
+                "name": "agent_lifecycle",
+                "title": "agent-lifecycle launcher",
+                "version": "0",
+            }
+        }
+        thread_options = {"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox}
+        if self.writer is not None:
+            client["capabilities"] = {"experimentalApi": True}
+            thread_options["dynamicTools"] = list(SPECS)
+        hello = self.request("initialize", client)
         product = str(hello.get("userAgent", "")).split(" ")[0]
         if product.partition("/")[2] != version:
             raise Denied("unsupported-version")
         self._write({"method": "initialized"})
-        started = self.request(
-            "thread/start",
-            {"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox},
-        )
+        started = self.request("thread/start", thread_options)
         thread = started.get("thread")
         if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
             raise Denied("unsupported-server")
@@ -180,7 +283,7 @@ class AppServerChannel:
         return {
             "threadId": self.thread,
             "generation": dict(self.process),
-            "exclusive": not self.broken and self.alive(),
+            "exclusive": self.exclusive(),
             "activeTurnId": self.active,
             # Half a line may be a prompt: unknown, so nothing is sent.
             "pendingPrompt": None if self._buffer else bool(self.prompts),
@@ -190,6 +293,13 @@ class AppServerChannel:
     def turn_start(self, text, guard):
         if self.state() != guard or guard["activeTurnId"] is not None:
             raise Refused
+        granted = None
+        if self.writer is not None:
+            # Pinned before the send: the turn's tools belong to this one only.
+            self.granted = None
+            granted = self.binding()
+            if granted is None:
+                raise Refused
         result = self.request(
             "turn/start",
             {"threadId": self.thread, "input": [{"type": "text", "text": text}]},
@@ -198,6 +308,8 @@ class AppServerChannel:
         if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
             self.broken = True
             raise ChannelError("no turn")
+        if granted is not None:
+            self.granted = (turn["id"], granted)
         if turn["id"] not in self._finished:
             self.active = turn["id"]
 
@@ -215,7 +327,10 @@ class Launcher:
 
     atomic_guard = True
 
-    def __init__(self, procs, version, spawn=subprocess.Popen, timeout=30):
+    def __init__(self, procs, version, spawn=subprocess.Popen, timeout=30, tools=False):
+        self.tools = tools is True
+        self.service = None
+        self.ledger = None
         self.procs = procs
         self.pinned = version
         self.spawn = spawn
@@ -231,6 +346,13 @@ class Launcher:
         self.host = host
         if host.waker is not None:
             host.waker.gates = host.identity.gates
+
+    def expose(self, service):
+        """Give Host.serve()'s service to agents launched from now on, as tools."""
+        if not self.tools:
+            raise Denied("tools-disabled")
+        self.ledger = CallLedger(self.host.databases.path(LEDGER))
+        self.service = service
 
     # Durable record: which process holds each role, and its unsent draft.
 
@@ -276,6 +398,8 @@ class Launcher:
         with identity.guard(role):
             if uid in (0, os.getuid()):
                 raise Denied("shared-uid")
+            if self.tools and self.service is None:
+                raise Denied("no-service")
             with self._reserve:
                 records = self._records()
                 self._available(records, role, uid)
@@ -285,6 +409,8 @@ class Launcher:
                 # Unlike a pipe, a socket cannot be opened through /proc.
                 ours, theirs = socket.socketpair()
                 try:
+                    if self.tools:  # before the child can write anything
+                        ours.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                     child = self.spawn(
                         argv,
                         stdin=theirs,
@@ -324,7 +450,18 @@ class Launcher:
                     self._record(role, pending=False)
                     raise
             try:
-                channel = AppServerChannel(ours, child, process, self.timeout)
+                writer = None
+                if self.tools:
+                    writer = (child.pid, self.procs.credential_uid(child.pid, uid))
+                channel = AppServerChannel(
+                    ours,
+                    child,
+                    process,
+                    self.timeout,
+                    writer,
+                    lambda: identity.registration(role),
+                )
+                channel.uid = uid
                 channel.draft = records.get(role, {}).get("draft", "")
                 channel.open(self.pinned, cwd, approval, sandbox)
                 identity.bind(role, uid, process, ttl)
@@ -390,9 +527,133 @@ class Launcher:
             return dict(channel.prompts)
 
     def poll(self):
+        """Read what the servers sent, then run their tool calls. Same thread as
+        the broker: its databases belong to it."""
         for role in list(self.channels):
             with self.host.identity.guard(role):
-                self.channels[role].drain()
+                channel = self.channels[role]
+                channel.drain()
+                for _ in range(len(channel.calls)):
+                    channel.drain()  # it may resolve a call or raise a prompt
+                    # Half a line may be a prompt: the call waits for the rest.
+                    if channel.broken or channel._buffer or not channel.calls:
+                        break
+                    # Stays queued until answered, so a resolution can remove it.
+                    number, params = channel.calls[0]
+                    answer = self._run(role, channel, number, params)
+                    channel.drain()
+                    channel.finish_line()
+                    if channel.pending(number):
+                        channel.respond(number, answer)
+                        channel.calls.pop(0)
+
+    def _stale(self, role, channel, registration):
+        """Why `registration` no longer speaks for this channel, or None."""
+        identity = self.host.identity
+        if identity.current(role) != channel.process:
+            return "identity-changed"
+        if registration is None or identity.registration(role) != registration:
+            return "registration-changed"
+        return None
+
+    def _unfit(self, role, channel, number, thread, turn):
+        """Why this request may not run a tool right now, or None."""
+        channel.drain()
+        if not channel.pending(number):
+            return "resolved"
+        if thread != channel.thread or not channel.exclusive():
+            return "foreign-thread"
+        # Only a turn the host started has a registration to speak under.
+        granted = channel.granted
+        if granted is None or turn != granted[0] or turn != channel.active:
+            return "stale-turn"
+        if channel.draft or channel.prompts or channel._buffer:
+            return "held"
+        return self._stale(role, channel, granted[1])
+
+    def _run(self, role, channel, number, params):
+        """One tool call, under the role's gate."""
+
+        def refused(reason):
+            return {"ok": False, "reason": reason}
+
+        tool, args = params["tool"], params.get("arguments")
+        thread, turn = params.get("threadId"), params.get("turnId")
+        call = params.get("callId")
+        why = self._unfit(role, channel, number, thread, turn)
+        if why:
+            return refused(why)
+        if not isinstance(call, str) or not 0 < len(call) <= 200:
+            return refused("bad-call")
+        if not isinstance(args, dict):
+            return refused("bad-request")
+        incident = attempt = None
+        if tool == "pickup":
+            incident, attempt = args.get("incident_id"), args.get("attempt_id")
+            if (
+                not isinstance(incident, str)
+                or not 0 < len(incident) <= 80
+                or type(attempt) is not int
+                or not 0 <= attempt < 2**63
+            ):
+                return refused("bad-request")
+        why = self.ledger.claim(
+            role, channel.process, thread, turn, call, tool, incident, attempt
+        )
+        if why:
+            return refused(why)
+        why = self._unfit(role, channel, number, thread, turn)  # the claim takes time
+        if why:  # certainly never ran
+            self.ledger.settle(role, channel.process, thread, call, "refused")
+            return refused(why)
+        # If this raises, the call stays `executing`: uncertain, never replayed.
+        answer = self.service.handle(
+            Peer(channel.process["pid"], channel.uid), {"op": tool, "args": args}
+        )
+        self.ledger.settle(
+            role, channel.process, thread, call, "done" if answer["ok"] else "refused"
+        )
+        return answer
+
+    def announce(self, role):
+        """Ask the agent to call `ready`, once per process and registration.
+
+        sent, duplicate, deferred, uncertain or unsupported.
+        """
+        identity = self.host.identity
+        with identity.guard(role):
+            channel = self.channels.get(role)
+            if self.service is None or channel is None:
+                return "unsupported"
+            binding = identity.registration(role)
+            if self._stale(role, channel, binding):
+                return "unsupported"
+            key = (role, channel.process, binding)
+            before = self.ledger.announced(*key)
+            if before:
+                return "duplicate" if before == "done" else "uncertain"
+            state = channel.state()
+            if state["exclusive"] is not True:
+                return "unsupported"
+            if (
+                state["pendingPrompt"] is not False
+                or state["draft"]
+                or state["activeTurnId"] is not None
+            ):
+                return "deferred"
+            self.ledger.announce(*key, "executing")
+            if self._stale(role, channel, binding):  # the claim takes time
+                self.ledger.announce(*key, None)
+                return "unsupported"
+            try:
+                channel.turn_start(READY_TEXT, state)
+            except Refused:
+                self.ledger.announce(*key, None)
+                return "deferred"
+            except Exception:
+                return "uncertain"
+            self.ledger.announce(*key, "done")
+            return "sent"
 
     def recheck(self):
         """Hand unsent notifications to fresh sessions, then retry what never ran."""
@@ -428,3 +689,6 @@ class Launcher:
         for channel in self.channels.values():
             channel.close()
         self.channels = {}
+        if self.ledger is not None:
+            self.ledger.close()
+            self.ledger = self.service = None
