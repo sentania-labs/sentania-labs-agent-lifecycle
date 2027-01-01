@@ -10,14 +10,21 @@ nothing here is atomic across processes.
     identity.authenticate(credential) -> {"name","boot","pid","start","expires"}
     identity.current(name)            -> {"boot","pid","start"} of the live one
     verify(task_id, attempt_id, revision, evidence) -> True if independently checked
+    verifier(context, evidence) -> True; the same check, made by the router itself
+
+The router is only ever opened through SupervisedRouter, which needs the
+verifier again on every restart. `verify` gates a completion before the router
+is asked; the router's own report, with the caller's revision, decides it.
 
 No real transport exists here. Without an injected one, delivery is LocalInbox.
 """
 
+import contextlib
 import hashlib
 import math
 import re
 import sqlite3
+import threading
 
 from .supervision import Denied
 
@@ -59,6 +66,77 @@ def _number(value):
     return value if type(value) in (int, float) and math.isfinite(value) else None
 
 
+def _disposition(result):
+    """Only these two mean the router holds the report."""
+    if isinstance(result, dict):
+        result = result.get("disposition")
+    return result if result in ("applied", "duplicate") else None
+
+
+class _Permit:
+    def __init__(self, recheck):
+        self.recheck = recheck
+        self.reason = None
+
+
+class SupervisedRouter:
+    """A router opened in supervised mode with an evidence verifier, or nothing.
+
+    Off unless `enabled` is True. `factory` is the Router class; by default it is
+    imported, and a missing or incompatible one refuses.
+    """
+
+    def __init__(self, path, clock, verifier=None, enabled=False, factory=None, **options):
+        if enabled is not True:
+            raise Denied("routing-disabled")
+        if not callable(verifier):
+            raise Denied("no-verifier")
+        self.__verifier = verifier
+        self.__permit = None
+        self.__held = threading.Lock()
+        try:
+            if factory is None:
+                from routing import Router as factory
+            self.router = factory(
+                path, clock, supervised=True, verifier=self.__verify, **options
+            )
+        except Exception:  # includes a router too old to know these arguments
+            raise Denied("routing-unavailable") from None
+
+    @property
+    def busy(self):
+        return self.__held.locked()
+
+    @contextlib.contextmanager
+    def permitting(self, recheck):
+        """The verifier answers only inside a broker report, under its authority.
+
+        One report at a time: an overlapping or reentrant one is refused.
+        """
+        if not self.__held.acquire(blocking=False):
+            raise Denied("report-in-progress")
+        permit = self.__permit = _Permit(recheck)
+        try:
+            yield permit
+        finally:
+            self.__permit = None
+            self.__held.release()
+
+    def __verify(self, context, evidence):
+        # Runs inside the router's report, so nothing here calls the router.
+        permit = self.__permit
+        if permit is None:
+            return False
+        try:
+            permit.recheck(context)
+            verified = self.__verifier(context, evidence) is True
+            permit.recheck(context)  # verification takes time
+        except Denied as denial:
+            permit.reason = denial.reason
+            raise  # like any failure here: the router rolls back, the key survives
+        return verified
+
+
 class DispatchStore:
     """Which process generation each task attempt was handed to."""
 
@@ -71,21 +149,24 @@ class DispatchStore:
                 " PRIMARY KEY (task, attempt))"
             )
             self.db.execute(
-                "CREATE TABLE IF NOT EXISTS accepted (task TEXT, key TEXT, report TEXT,"
-                " PRIMARY KEY (task, key))"
+                "CREATE TABLE IF NOT EXISTS accepted_scoped (task TEXT, agent TEXT,"
+                " generation TEXT, key TEXT, report TEXT,"
+                " PRIMARY KEY (task, agent, generation, key))"
             )
 
-    def accepted(self, task, key):
+    def accepted(self, task, agent, generation, key):
         row = self.db.execute(
-            "SELECT report FROM accepted WHERE task=? AND key=?", (str(task), str(key))
+            "SELECT report FROM accepted_scoped"
+            " WHERE task=? AND agent=? AND generation=? AND key=?",
+            (str(task), str(agent), str(generation), str(key)),
         ).fetchone()
         return row and row[0]
 
-    def accept(self, task, key, report):
+    def accept(self, task, agent, generation, key, report):
         with self.db:
             self.db.execute(
-                "INSERT OR IGNORE INTO accepted VALUES (?,?,?)",
-                (str(task), str(key), report),
+                "INSERT OR IGNORE INTO accepted_scoped VALUES (?,?,?,?,?)",
+                (str(task), str(agent), str(generation), str(key), report),
             )
 
     def record(self, task, attempt, recipient, generation):
@@ -123,10 +204,15 @@ class _Guard:
 
 class RoutingBroker:
     def __init__(
-        self, router, transport, identity, teams, tokens, verify, clock, dispatches
+        self, routing, transport, identity, teams, tokens, verify, clock, dispatches
     ):
         """teams: {role: {"lead": name, "workers": (name, ...)}}."""
-        self.__router = router
+        if not isinstance(routing, SupervisedRouter):
+            raise Denied("unsupervised")
+        if not callable(verify):
+            raise Denied("no-verifier")
+        self.__routing = routing
+        self.__router = routing.router
         self.__transport = transport
         self.__identity = identity
         self.__teams = {
@@ -214,6 +300,8 @@ class RoutingBroker:
         self, credential, task_id, attempt_id, revision, kind, evidence, report_key=None
     ):
         """Pickup, blockage or closure, by the process the attempt was sent to."""
+        if self.__routing.busy:  # before anything touches the router mid-report
+            raise Denied("report-in-progress")
         name = self.__caller(credential)
         task = self.__task(task_id)
         if name not in self.__team(task)[1]:
@@ -225,12 +313,47 @@ class RoutingBroker:
         if kind not in REPORTS:
             raise Denied("unknown-report")
         digest = hashlib.sha256(repr((name, attempt_id, kind, evidence)).encode()).hexdigest()
-        previous = report_key and self.__dispatches.accepted(task_id, report_key)
-        if previous:
-            # A retry of an accepted report changes nothing, whatever moved since.
-            if previous != digest:
-                raise Denied("report-key-reused")
+        if type(revision) is not int or type(task["revision"]) is not int:
+            raise Denied("stale-revision")
+        if revision > task["revision"]:
+            raise Denied("future-revision")
+        # The router's own generation for this recipient. Without it no key is
+        # looked up and nothing is sent.
+        generation = next(
+            (
+                attempt.get("recipient_generation")
+                for attempt in task.get("attempts", ())
+                if attempt.get("id") == attempt_id and attempt.get("recipient") == name
+            ),
+            None,
+        )
+        bound = type(generation) is int
+        scope = (task_id, name, generation)
+        noted = bound and report_key and self.__dispatches.accepted(*scope, report_key)
+        if noted and noted != digest:
+            raise Denied("report-key-reused")
+        # Read only: what the router itself says it applied, exactly.
+        applied = bound and bool(report_key) and any(
+            (
+                record.get("task_id"),
+                record.get("attempt_id"),
+                record.get("agent"),
+                record.get("kind"),
+                record.get("evidence"),
+                record.get("report_key"),
+                record.get("disposition"),
+            )
+            == (task_id, attempt_id, name, kind, evidence, report_key, "applied")
+            and record.get("generation") == generation
+            for record in task.get("reports", ())
+        )
+        # A retry of an accepted report, or one applied and lost before it was
+        # noted here. Nothing is sent to the router and nothing changes there.
+        if noted or (applied and revision != task["revision"]):
             self.__same_process(name, task_id, task)
+            if not applied:
+                raise Denied("report-rejected")
+            self.__dispatches.accept(*scope, report_key, digest)
             return self.__metadata(task)
         if revision != task["revision"]:
             raise Denied("stale-revision")
@@ -263,12 +386,62 @@ class RoutingBroker:
                 raise Denied("state-changed")
             self.__delivered(name, task_id, task)
             self.__live_lease(task)
-        self.__router.report(
-            self.__tokens[name], task_id, attempt_id, kind, evidence, report_key=report_key
+        if not bound:
+            raise Denied("no-generation")
+        self.__submit(
+            credential,
+            name,
+            task_id,
+            task,
+            attempt_id,
+            kind,
+            evidence,
+            report_key,
+            revision,
         )
         if report_key:
-            self.__dispatches.accept(task_id, report_key, digest)
+            self.__dispatches.accept(*scope, report_key, digest)
         return self.__metadata(self.__task(task_id))
+
+    def __submit(
+        self,
+        credential,
+        name,
+        task_id,
+        task,
+        attempt_id,
+        kind,
+        evidence,
+        report_key,
+        revision,
+    ):
+        """The router's transactional report. Anything not accepted is a refusal."""
+
+        def recheck(context):
+            expected = (task_id, attempt_id, name, revision)
+            keys = ("task", "attempt", "agent", "revision")
+            if tuple(context[key] for key in keys) != expected:
+                raise Denied("context-mismatch")
+            if self.__caller(credential) != name:
+                raise Denied("identity-changed")
+            self.__same_process(name, task_id, task)
+            self.__live_lease(task)
+
+        with self.__routing.permitting(recheck) as permit:
+            try:
+                result = self.__router.report(
+                    self.__tokens[name],
+                    task_id,
+                    attempt_id,
+                    kind,
+                    evidence,
+                    report_key=report_key,
+                    expected_revision=revision,
+                )
+            except Exception:  # the router's own wording is not passed on
+                result = None
+        if _disposition(result) is None:
+            raise Denied(permit.reason or "report-rejected")
 
     # Authority
 

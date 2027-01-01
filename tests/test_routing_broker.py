@@ -7,10 +7,12 @@ is silent, an assertion is marked ASSUMES and may need correcting, not the broke
 
 import importlib.util
 import os
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from agent_lifecycle.routing_broker import DispatchStore, RoutingBroker
+from agent_lifecycle.routing_broker import DispatchStore, RoutingBroker, SupervisedRouter
 from agent_lifecycle.supervision import Denied
 
 HAVE_ROUTING = importlib.util.find_spec("routing") is not None
@@ -54,6 +56,64 @@ class Transport:
             raise RuntimeError("reply lost")
 
 
+def supervised(stub):
+    return SupervisedRouter(
+        None,
+        lambda: 0,
+        verifier=lambda context, evidence: True,
+        enabled=True,
+        factory=lambda *args, **kwargs: stub,
+    )
+
+
+class Dependency(unittest.TestCase):
+    """Every way of not having a supervised, verified router refuses."""
+
+    def refused(self, reason, call, *args, **kwargs):
+        with self.assertRaises(Denied) as caught:
+            call(*args, **kwargs)
+        self.assertEqual(caught.exception.reason, reason)
+
+    def test_disabled_unverified_missing_or_old_router_refuses(self):
+        def old(path, clock, bindings=None):
+            return object()
+
+        yes = lambda context, evidence: True
+        open_ = SupervisedRouter
+        self.refused("routing-disabled", open_, "x", lambda: 0, verifier=yes)
+        self.refused("no-verifier", open_, "x", lambda: 0, enabled=True)
+        self.refused(
+            "routing-unavailable", open_, "x", lambda: 0, yes, True, factory=old
+        )
+        with mock.patch.dict(sys.modules, {"routing": None}):
+            self.refused("routing-unavailable", open_, "x", lambda: 0, yes, True)
+
+    def test_broker_takes_neither_a_bare_router_nor_no_verifier(self):
+        rest = (Transport(), Identity(), {}, {})
+        self.refused(
+            "unsupervised", RoutingBroker, object(), *rest, bool, lambda: 0, None
+        )
+        self.refused(
+            "no-verifier",
+            RoutingBroker,
+            supervised(object()),
+            *rest,
+            None,
+            lambda: 0,
+            None,
+        )
+
+    def test_one_permit_at_a_time(self):
+        routing = supervised(object())
+        with routing.permitting(lambda context: None):
+            with self.assertRaises(Denied) as caught:
+                with routing.permitting(lambda context: None):
+                    pass
+            self.assertEqual(caught.exception.reason, "report-in-progress")
+            self.assertTrue(routing.busy)  # the refusal did not free the first
+        self.assertFalse(routing.busy)
+
+
 class Metadata(unittest.TestCase):
     """Needs no prototype: a stub router returns prose in every field."""
 
@@ -87,7 +147,7 @@ class Metadata(unittest.TestCase):
         store = DispatchStore(":memory:")
         self.addCleanup(store.close)
         broker = RoutingBroker(
-            Stub(),
+            supervised(Stub()),
             Transport(),
             identity,
             {"build": {"lead": "boss", "workers": ("ann",)}},
@@ -120,18 +180,49 @@ class Gates(unittest.TestCase):
             "attempt_id": "a1",
             "lease_until": 900,
             "escalations": [],
-            "attempts": [{"id": "a1", "recipient": "ann", "outcome": "delivered"}],
+            "attempts": [
+                {
+                    "id": "a1",
+                    "recipient": "ann",
+                    "recipient_generation": 7,
+                    "outcome": "delivered",
+                }
+            ],
         }
         self.reports = []
         self.during = lambda: None
+        self.keys = set()
+        self.records = []
+        self.answer = "applied"
         case = self
 
         class Stub:
             def show(self, task_id):
-                return {**case.task, "attempts": [dict(a) for a in case.task["attempts"]]}
+                return {
+                    **case.task,
+                    "attempts": [dict(a) for a in case.task["attempts"]],
+                    "reports": list(case.records),
+                }
 
-            def report(self, *args, **kwargs):
+            def report(self, *args, report_key=None, expected_revision):
+                if report_key in case.keys:
+                    return "duplicate"
                 case.reports.append(args)
+                if isinstance(case.answer, Exception):
+                    raise case.answer
+                if report_key and case.answer == "applied":
+                    case.keys.add(report_key)
+                    names = ("task_id", "attempt_id", "kind", "evidence")
+                    case.records.append(
+                        dict(
+                            zip(names, args[1:]),
+                            agent="ann",
+                            generation=7,
+                            report_key=report_key,
+                            disposition="applied",
+                        )
+                    )
+                return case.answer
 
         def verify(*args):
             case.during()
@@ -142,7 +233,7 @@ class Gates(unittest.TestCase):
         self.dispatches = DispatchStore(":memory:")
         self.addCleanup(self.dispatches.close)
         self.broker = RoutingBroker(
-            Stub(),
+            supervised(Stub()),
             Transport(),
             self.identity,
             {"build": {"lead": "boss", "workers": ("ann",)}},
@@ -166,6 +257,41 @@ class Gates(unittest.TestCase):
             self.report(kind)
         self.assertEqual(caught.exception.reason, reason)
         self.assertEqual(self.reports, [])
+
+    def test_a_rejected_report_is_never_success_or_cached(self):
+        self.bind()
+        for answer in (None, "rejected", {"disposition": "stale"}, RuntimeError("x")):
+            with self.subTest(answer=answer):
+                self.answer = answer
+                with self.assertRaises(Denied) as caught:
+                    self.report("complete", key="k")
+                self.assertEqual(caught.exception.reason, "report-rejected")
+                self.assertIsNone(self.dispatches.accepted("t1", "ann", 7, "k"))
+        self.answer = "applied"
+        self.report("complete", key="k")
+        self.assertIsNotNone(self.dispatches.accepted("t1", "ann", 7, "k"))
+
+    def test_missing_or_non_integer_generation_sends_nothing(self):
+        self.bind()
+        attempt = self.task["attempts"][0]
+        for generation in (None, "7", 7.0, True):
+            with self.subTest(generation=generation):
+                attempt["recipient_generation"] = generation
+                self.refused("no-generation", "complete")
+        del attempt["recipient_generation"]
+        self.refused("no-generation", "complete")
+
+    def test_keys_are_bound_to_the_exact_router_generation(self):
+        self.bind()
+        self.report("complete", key="k")
+        self.assertIsNotNone(self.dispatches.accepted("t1", "ann", 7, "k"))
+        self.assertIsNone(self.dispatches.accepted("t1", "ann", 8, "k"))
+        # A record from another generation does not vouch for a retry.
+        self.records[0]["generation"] = 8
+        with self.assertRaises(Denied) as caught:
+            self.report("complete", key="k")
+        self.assertEqual(caught.exception.reason, "report-rejected")
+        self.assertEqual(len(self.reports), 1)
 
     def test_missing_binding_denies_inspection_and_reports(self):
         with self.assertRaises(Denied):
@@ -265,7 +391,10 @@ class Routing(unittest.TestCase):
         self.now = 1000.0
         self.transport = Transport()
         self.identity = Identity()
-        self.router = self.open()
+        self.contexts = []
+        self.checking = lambda context, evidence: evidence == "verified"
+        self.routing = self.open()
+        self.router = self.routing.router
         self.addCleanup(lambda: self.router.close())
         self.router.enroll_lead(LEAD_TOKEN, "build")
         self.tokens = {"boss": LEAD_TOKEN}
@@ -278,11 +407,18 @@ class Routing(unittest.TestCase):
 
     def open(self):
         bindings = StaticBindings({"build": ("boss", token_hash(LEAD_TOKEN))})
-        return Router(self.db, lambda: self.now, bindings=bindings)
+
+        def verifier(context, evidence):
+            self.contexts.append(context)
+            return self.checking(context, evidence)
+
+        return SupervisedRouter(
+            self.db, lambda: self.now, verifier, True, bindings=bindings
+        )
 
     def make_broker(self, transport=None, verify=None):
         return RoutingBroker(
-            self.router,
+            self.routing,
             transport or self.transport,
             self.identity,
             {"build": {"lead": "boss", "workers": ("ann", "bea")}},
@@ -296,7 +432,8 @@ class Routing(unittest.TestCase):
         self.dispatches.close()
         self.dispatches = DispatchStore(self.dispatch_db)
         self.router.close()
-        self.router = self.open()  # same bindings, no re-registration
+        self.routing = self.open()  # same bindings, no re-registration
+        self.router = self.routing.router
         self.broker = self.make_broker()
 
     def cred(self, name="boss"):
@@ -345,6 +482,249 @@ class Routing(unittest.TestCase):
         with self.assertRaises(Denied) as caught:
             call(*args, **kwargs)
         self.assertEqual(caught.exception.reason, reason)
+
+    # Supervised router
+
+    def acked(self):
+        task_id = self.delivered()
+        self.report("ann", task_id, "ack")
+        return task_id
+
+    def generation(self, task_id):
+        """The router's generation for the current attempt's recipient."""
+        shown = self.router.show(task_id)
+        (found,) = (
+            attempt["recipient_generation"]
+            for attempt in shown["attempts"]
+            if attempt["id"] == shown["attempt_id"]
+        )
+        self.assertIs(type(found), int)
+        return found
+
+    def still_open(self, task_id):
+        self.assertNotIn(self.router.show(task_id)["state"], ("complete", "completed"))
+
+    def test_unsupervised_database_is_not_taken_over(self):
+        path = self.db + ".legacy"
+        Router(path, lambda: self.now).close()
+        self.denied(
+            "routing-unavailable",
+            SupervisedRouter,
+            path,
+            lambda: self.now,
+            lambda context, evidence: True,
+            True,
+        )
+
+    def test_cold_restart_completes_through_the_new_verifier(self):
+        task_id = self.acked()
+        self.restart()
+        view = self.view(task_id)
+        self.report("ann", task_id, "complete")
+        context = self.contexts[-1]
+        self.assertLessEqual(
+            {"task", "attempt", "agent", "generation", "revision", "payload"},
+            set(context),
+        )
+        self.assertEqual(
+            (context["task"], context["attempt"], context["agent"], context["revision"]),
+            (task_id, view["attempt_id"], "ann", view["revision"]),
+        )
+
+    def test_router_verifier_refusal_or_failure_is_not_cached(self):
+        task_id = self.acked()
+
+        def broken(context, evidence):
+            raise RuntimeError("verifier down")
+
+        def recovered(context, evidence):
+            return True
+
+        def refused(key):
+            self.denied(
+                "report-rejected",
+                self.report,
+                "ann",
+                task_id,
+                "complete",
+                report_key=key,
+            )
+            self.still_open(task_id)
+
+        self.checking = lambda context, evidence: False
+        refused("c")
+        self.checking = recovered
+        refused("c")  # the router keeps its answer for an exact retry
+        self.checking = broken
+        refused("d")
+        self.checking = recovered
+        self.report("ann", task_id, "complete", report_key="d")  # nothing was kept
+
+    def during_router_verification(self, reason, change):
+        task_id = self.acked()
+        revision = self.view(task_id)["revision"]
+
+        def checking(context, evidence):
+            change(task_id, revision)
+            return True
+
+        self.checking = checking
+        self.denied(reason, self.report, "ann", task_id, "complete")
+        self.still_open(task_id)
+
+    def test_lease_expiry_inside_router_verification(self):
+        def expire(task_id, revision):
+            self.now += 901
+
+        self.during_router_verification("task-lease-expired", expire)
+
+    def test_new_generation_inside_router_verification(self):
+        self.during_router_verification(
+            "identity-changed", lambda task_id, revision: self.identity.start("ann")
+        )
+
+    def test_concurrent_reassignment_inside_router_verification(self):
+        def reassign(task_id, revision):
+            # A second connection. Whether it lands or is locked out, no closure.
+            other = self.open().router
+            try:
+                other.assign(LEAD_TOKEN, task_id, revision, "bea", note="assigned")
+            finally:
+                other.close()
+
+        self.during_router_verification("report-rejected", reassign)
+
+    def test_retry_after_a_crash_between_router_and_cache(self):
+        task_id = self.acked()
+        revision = self.view(task_id)["revision"]
+        with mock.patch.object(self.dispatches, "accept", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.report("ann", task_id, "complete", report_key="c")
+        closed = self.view(task_id)
+        self.restart()
+        records = self.router.show(task_id)["reports"]
+        with mock.patch.object(self.router, "report") as sent:
+            for reason, evidence, changed in (
+                ("stale-revision", "claim", revision),
+                ("future-revision", "verified", closed["revision"] + 1),
+            ):
+                self.denied(
+                    reason,
+                    self.report,
+                    "ann",
+                    task_id,
+                    "complete",
+                    evidence,
+                    report_key="c",
+                    revision=changed,
+                )
+            self.report("ann", task_id, "complete", report_key="c", revision=revision)
+        sent.assert_not_called()
+        self.assertEqual(self.router.show(task_id)["reports"], records)
+        self.assertEqual(self.view(task_id), closed)
+
+    def test_reentrant_report_is_refused(self):
+        task_id = self.acked()
+        view = self.view(task_id)
+        credential = self.cred("ann")
+        inner = []
+
+        def checking(context, evidence):
+            try:
+                self.broker.report(
+                    credential,
+                    task_id,
+                    view["attempt_id"],
+                    view["revision"],
+                    "blocked",
+                    "x",
+                )
+            except Denied as denial:
+                inner.append(denial.reason)
+            return True
+
+        self.checking = checking
+        self.report("ann", task_id, "complete")
+        self.assertEqual(inner, ["report-in-progress"])
+
+    def test_new_worker_may_use_the_same_ack_key(self):
+        task_id = self.delivered()
+        self.report("ann", task_id, "ack", report_key="pickup")
+        self.broker.assign(self.cred(), task_id, self.view(task_id)["revision"], "bea")
+        self.restart()
+        self.broker.ready(self.cred("bea"))
+        self.broker.pump()
+        self.report("bea", task_id, "ack", report_key="pickup")
+        self.assertEqual(self.view(task_id)["ack_state"], "acknowledged")
+        generation = self.generation(task_id)
+        self.assertIsNotNone(
+            self.dispatches.accepted(task_id, "bea", generation, "pickup")
+        )
+        self.assertIsNone(
+            self.dispatches.accepted(task_id, "bea", generation + 1, "pickup")
+        )
+        (record,) = (
+            record
+            for record in self.router.show(task_id)["reports"]
+            if record["agent"] == "bea" and record["report_key"] == "pickup"
+        )
+        self.assertEqual(record["generation"], generation)
+
+    def test_crash_before_the_router_applies_leaves_nothing_behind(self):
+        task_id = self.acked()
+        with mock.patch.object(self.router, "report", side_effect=OSError):
+            self.denied(
+                "report-rejected",
+                self.report,
+                "ann",
+                task_id,
+                "complete",
+                report_key="c",
+            )
+        generation = self.generation(task_id)
+        self.assertIsNone(self.dispatches.accepted(task_id, "ann", generation, "c"))
+        self.restart()
+        self.report("ann", task_id, "complete", report_key="c")
+
+    def test_router_hold_after_premature_completion_refuses_every_report(self):
+        task_id = self.delivered()
+        view = self.view(task_id)
+        result = self.router.report(
+            self.tokens["ann"],
+            task_id,
+            view["attempt_id"],
+            "complete",
+            "premature",
+            "late-key",
+            expected_revision=view["revision"],
+        )
+        if isinstance(result, dict):
+            result = result.get("disposition")
+        self.assertEqual(result, "late")
+        held = self.router.show(task_id)
+        self.assertEqual(held["hold"], 1)
+        for kind in ("ack", "blocked", "complete"):
+            with self.subTest(kind):
+                self.denied("held", self.report, "ann", task_id, kind)
+        after = self.router.show(task_id)
+        for key in ("state", "ack_state", "revision", "attempt_id", "hold"):
+            self.assertEqual(after[key], held[key], key)
+        self.assertEqual(self.view(task_id)["next_action"], "lead-review")
+
+    def test_former_owner_cannot_replay_an_accepted_report(self):
+        task_id = self.delivered()
+        revision = self.view(task_id)["revision"]
+        self.report("ann", task_id, "ack", report_key="a")
+        self.broker.assign(self.cred(), task_id, self.view(task_id)["revision"], "bea")
+        self.denied(
+            "not-assignee",
+            self.report,
+            "ann",
+            task_id,
+            "ack",
+            report_key="a",
+            revision=revision,
+        )
 
     # Scope
 
