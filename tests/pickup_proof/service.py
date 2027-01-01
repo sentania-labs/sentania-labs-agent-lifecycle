@@ -42,9 +42,8 @@ def check(condition, what):
 
 
 class Agent:
-    def __init__(self, world, fd, lead=False):
+    def __init__(self, world, fd):
         self.world = world
-        self.lead = lead  # set by this process, never by what the channel says
         self.channel = Channel(socket.socket(fileno=fd))
 
     def call(self, _command, **args):
@@ -64,11 +63,6 @@ class Agent:
                     self.channel.fill()
                 continue
             message = self.channel.pop()
-            if "ask" in message:
-                check(message["ask"] == "inbox", "unknown question")
-                answer = self.world.inbox() if self.lead else {"refused": "not-lead"}
-                self.channel.send({"answer": answer})
-                continue
             check("error" not in message, f"{_command}: {message.get('error')}")
             return message["result"]
 
@@ -152,13 +146,13 @@ class World:
             self.waker.close()
         self.host.close()
 
-    def inbox(self):
-        """The lead's newest incident wake, as the durable inbox holds it."""
-        for message in reversed(self.router.inbox(self.token)):
-            reason = str(message.get("reason", ""))
-            if message["type"] == "escalation" and reason.startswith("incident_wake:"):
-                return {"task_id": message["task"], "incident_id": reason.split(":", 1)[1]}
-        raise AssertionError("no incident wake in the lead's inbox")
+    def wake_status(self, task):
+        """Whether the router delivered the incident wake to its lead."""
+        return [
+            e["status"]
+            for e in self.router.show(task)["escalations"]
+            if e["reason"] == WANTED
+        ]
 
     def open_reasons(self, task):
         return [
@@ -240,20 +234,35 @@ def deny_direct_state(world, agents):
 def refuse_others(world, lead, worker, task, attempt):
     """Wrong callers and attempts, while the incident is still open."""
     args = {"incident_id": INCIDENT, "attempt_id": attempt}
-    asked = worker.call("ask_inbox")
-    check(asked == {"refused": "not-lead"}, f"the worker channel read the inbox: {asked}")
-    refusals = {"worker_inbox": asked["refused"]}
+    refusals = {}
     for label, answer in (
+        ("worker_inbox", worker.call("op", op="inbox", args={})),
+        ("lead_subprocess_inbox", lead.call("child_probe", op="inbox", args={})),
+        ("worker_ready_subprocess", worker.call("child_probe", op="ready", args={})),
         ("worker", worker.call("op", op="pickup", args=args)),
         ("lead_subprocess", lead.call("child_probe", op="pickup", args=args)),
         ("wrong_attempt", lead.call(
             "op", op="pickup", args={**args, "attempt_id": attempt + 1})),
     ):
-        check(answer["ok"] is False, f"{label} picked up: {answer}")
+        check(answer["ok"] is False, f"{label} was not refused: {answer}")
         refusals[label] = answer["reason"]
     check(WANTED in world.open_reasons(task), "a refused caller cleared the wake")
     check(world.picked_up() is None, "a refused caller was recorded")
     return refusals
+
+
+def listed(task, attempt):
+    """What the lead's native inbox holds while the incident is open."""
+    return {
+        "incidents": [
+            {
+                "incident_id": INCIDENT,
+                "task_id": task,
+                "attempt_id": attempt,
+                "pickable": True,
+            }
+        ]
+    }
 
 
 def unchanged(world, task, before):
@@ -264,18 +273,21 @@ def unchanged(world, task, before):
 
 def isolation(world, lead, worker):
     task, attempt, incident, before = route_work(world, lead, worker)
-    world.router.set_status(world.token, "idle")
+    lead.ok("ready")
     world.host.broker.pump()
-    check(world.inbox() == {"task_id": task, "incident_id": INCIDENT}, "no inbox wake")
+    check(world.wake_status(task) == ["delivered"], "the incident wake was not delivered")
+    check(lead.ok("inbox") == listed(task, attempt), "not in the lead's inbox")
     denied = deny_direct_state(world, {"lead": lead, "worker": worker})
     world.stop()
     world.start()
+    check(lead.ok("inbox") == listed(task, attempt), "inbox did not survive reopening")
     refusals = refuse_others(world, lead, worker, task, attempt)
     lead.ok("pickup", incident_id=INCIDENT, attempt_id=attempt)
     check(world.picked_up() == "boss", "no durable pickup")
     world.stop()
     world.start()
     check(world.picked_up() == "boss", "pickup did not survive reopening")
+    check(lead.ok("inbox") == {"incidents": []}, "a picked-up incident came back")
     check(world.supervise(incident) == "acknowledged", "supervisor missed the pickup")
     check(WANTED not in world.open_reasons(task), "the wake is still open")
     unchanged(world, task, before)
@@ -297,7 +309,7 @@ def turn_proof(world, lead, worker, thread, mode, code):
     resting = lead.call("state")
     check(resting["activeTurnId"] is None and resting["exclusive"], "lead is not resting")
     lead.call("hold", draft=True)
-    world.router.set_status(world.token, "idle")
+    lead.ok("ready")
     world.host.broker.pump()
     rows = world.waker.db.execute("SELECT key, status FROM wakes").fetchall()
     check(len(rows) == 1 and rows[0][1] == "pending", f"draft did not defer: {rows}")
@@ -369,6 +381,7 @@ def turn_proof(world, lead, worker, thread, mode, code):
         check(result["calls"] == [], "the text control made a tool call")
         check(picked is None and delivery == "pending", "model text counted as pickup")
         check(WANTED in world.open_reasons(task), "model text cleared the wake")
+        check(lead.ok("inbox") == listed(task, attempt), "model text emptied the inbox")
     else:
         calls = result["calls"]
         check([c["tool"] for c in calls] == ["read_inbox", "pickup_incident"], f"{calls}")
@@ -376,6 +389,7 @@ def turn_proof(world, lead, worker, thread, mode, code):
                   and c["threadId"] == thread for c in calls), f"uncorrelated: {calls}")
         check(picked == "boss" and delivery == "acknowledged", "no durable pickup")
         check(WANTED not in world.open_reasons(task), "the wake is still open")
+        check(lead.ok("inbox") == {"incidents": []}, "a picked-up incident is listed")
     return {
         "mode": mode,
         "thread": thread,
@@ -396,7 +410,7 @@ def main():
     agents = {"boss": (lead_pid, lead_uid), "ann": (worker_pid, worker_uid)}
     os.umask(0o077)
     listener = listen(os.path.join(root, "run", "broker.sock"), 0o666)
-    lead, worker = Agent(None, lead_fd, lead=True), Agent(None, worker_fd)
+    lead, worker = Agent(None, lead_fd), Agent(None, worker_fd)
     # The lead's app-server starts before any broker state exists.
     early = type("Early", (), {"listener": listener})()
     lead.world = early

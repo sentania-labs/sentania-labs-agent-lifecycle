@@ -9,6 +9,7 @@ nothing here is atomic across processes.
 
     identity.authenticate(credential) -> {"name","boot","pid","start","expires"}
     identity.current(name)            -> {"boot","pid","start"} of the live one
+    identity.binding(name)            -> the "binding" authenticate gave, while in force
     verify(task_id, attempt_id, revision, evidence) -> True if independently checked
     verifier(context, evidence) -> True; the same check, made by the router itself
 
@@ -185,6 +186,17 @@ class DispatchStore:
             (str(task), str(attempt)),
         ).fetchone()
 
+    def went_to(self, attempt, recipient, generation):
+        """Router attempt ids are unique across tasks."""
+        return (
+            self.db.execute(
+                "SELECT 1 FROM dispatch WHERE attempt=? AND recipient=? AND boot=?"
+                " AND pid=? AND start=?",
+                (str(attempt), recipient, *(generation[key] for key in GENERATION)),
+            ).fetchone()
+            is not None
+        )
+
     def retire(self, task, attempt):
         with self.db:
             self.db.execute(
@@ -271,6 +283,9 @@ class RoutingBroker:
         self.__verify = verify
         self.__clock = clock
         self.__dispatches = dispatches
+        # Lead name -> the authenticated identity that said ready. Memory only: a
+        # restarted broker notifies no lead until it says so again.
+        self.__ready = {}
 
     # Host only
 
@@ -280,11 +295,14 @@ class RoutingBroker:
         self.__router.sweep()
 
     def __dispatch(self, recipient, envelope):
-        from routing import NotDelivered
+        from routing import Fenced, NotDelivered
 
         if envelope.get("type") != "assignment":
             if recipient not in {lead for lead, _ in self.__teams.values()}:
                 raise NotDelivered("refused by broker")
+            if not self.lead_still_ready(recipient):
+                # Fenced: it stays pending and uses no retry.
+                raise Fenced("the lead is not ready")
             return self.__transport.send(recipient, envelope)
         task_id, attempt = envelope["task"], envelope["attempt"]
         task = self.__router.show(task_id)
@@ -306,6 +324,36 @@ class RoutingBroker:
         except NotDelivered:
             self.__dispatches.retire(task_id, attempt)
             raise
+
+    def lead_still_ready(self, name):
+        """Host only. The binding that said ready is in force, alive and in lease."""
+        seen = self.__ready.get(name)
+        if not seen:
+            return False
+        current = self.__identity.current(name)
+        if (
+            self.__clock() < seen["expires"]
+            and current
+            and all(current[key] == seen[key] for key in GENERATION)
+            and self.__identity.binding(name) == seen["binding"]
+        ):
+            return True
+        del self.__ready[name]  # only a fresh ready restores it
+        return False
+
+    def wake_allowed(self, key, recipient, generation):
+        """Host only. May this wake reach a session bound to process `generation`?
+
+        It must be the process bound now: for a notification the one that said
+        ready, for an assignment the one the attempt was dispatched to.
+        """
+        current = self.__identity.current(recipient)
+        if not current or generation != {name: current[name] for name in GENERATION}:
+            return False
+        kind, _, rest = key.partition(":")
+        if kind == "escalation":
+            return self.lead_still_ready(recipient)
+        return kind == "assign" and self.__dispatches.went_to(rest, recipient, current)
 
     # Agent operations
 
@@ -340,10 +388,37 @@ class RoutingBroker:
         return self.__metadata(self.__task(task_id))
 
     def ready(self, credential):
+        """A bound worker can take an assignment; a bound lead, notifications."""
         name = self.__caller(credential)
-        if not any(name in workers for _, workers in self.__teams.values()):
+        if any(name == lead for lead, _ in self.__teams.values()):
+            self.__ready.pop(name, None)
+            self.__routed("lead_ready", self.__tokens[name])
+            self.__ready[name] = self.__identity.authenticate(credential)
+        elif any(name in workers for _, workers in self.__teams.values()):
+            self.__router.set_status(self.__tokens[name], "idle")
+        else:
             raise Denied("unrelated")
-        self.__router.set_status(self.__tokens[name], "idle")
+
+    def inbox(self, credential):
+        """The lead's open incidents. Identifiers only; reading consumes nothing."""
+        name = self.__caller(credential)
+        roles = {role for role, (lead, _) in self.__teams.items() if lead == name}
+        if not roles:
+            raise Denied("not-lead")
+        incidents = []
+        for row in self.__routed("lead_incidents", self.__tokens[name]):
+            identifier = _shaped(row["incident_id"], IDENTIFIER)
+            if identifier is None or row["role"] not in roles:
+                continue
+            incidents.append(
+                {
+                    "incident_id": identifier,
+                    "task_id": row["task_id"],
+                    "attempt_id": row["attempt_id"],
+                    "pickable": row["pickable"] is True,
+                }
+            )
+        return {"incidents": incidents}
 
     def report(
         self, credential, task_id, attempt_id, revision, kind, evidence, report_key=None

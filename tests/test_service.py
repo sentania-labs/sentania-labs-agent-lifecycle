@@ -29,6 +29,7 @@ class Procs:
             100: (1, UID, shared),  # the first session's bound process
             101: (2, UID, {}),  # the build lead
             102: (3, UID, {}),  # the worker
+            103: (6, UID, {}),  # the lead of another domain
             200: (4, UID, shared),  # shared app server started from that session
             300: (5, UID, shared),  # a resumed second session behind that server
         }
@@ -49,6 +50,31 @@ class Procs:
 
 def process(pid, start):
     return {"boot": "boot", "pid": pid, "start": start}
+
+
+class LeadSession:
+    """An app-server stand-in for the lead's one thread, starting behind a draft."""
+
+    atomic_guard = True
+
+    def __init__(self):
+        self.calls, self.draft, self.generation = [], True, None
+
+    def version(self):
+        return "pinned"
+
+    def thread_state(self, thread):
+        return {
+            "threadId": thread,
+            "generation": self.generation,
+            "exclusive": True,
+            "activeTurnId": None,
+            "pendingPrompt": False,
+            "draft": self.draft,
+        }
+
+    def turn_start(self, thread, text, guard):
+        self.calls.append(thread)
 
 
 class BindingTest(unittest.TestCase):
@@ -97,6 +123,8 @@ class ServiceTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory, self.procs = directory.name, Procs()
+        self.now = 1000.0
+        self.session = self.waker = None  # no waker unless a test asks for one
         self.start_host()
         self.host.tokens["ann"] = self.router.register(
             "ann", "build", registrar=self.host.registrar
@@ -105,27 +133,48 @@ class ServiceTest(unittest.TestCase):
 
     def start_host(self):
         """What a host does on every start, short of registering workers."""
+        if self.session:
+            self.waker = CodexAppServerWake(
+                self.session,
+                os.path.join(self.directory, "wakes.db"),
+                "pinned",
+                enabled=True,
+            )
+            self.addCleanup(self.waker.close)
         host = Host(
             self.directory,
             [UID],
             bindings=StaticBindings(
-                {"build": ("boss", hashlib.sha256(b"boss-token").hexdigest())}
+                {
+                    "build": ("boss", hashlib.sha256(b"boss-token").hexdigest()),
+                    "executive": ("exec", hashlib.sha256(b"exec-token").hexdigest()),
+                }
             ),
-            teams={"build": {"lead": "boss", "workers": ("ann",)}},
+            teams={
+                "build": {"lead": "boss", "workers": ("ann",)},
+                "executive": {"lead": "exec", "workers": ()},
+            },
             verify=lambda task, attempt, revision, evidence: evidence == "good",
             verifier=lambda context, evidence: evidence == "good",
             procs=self.procs,
-            clock=lambda: 1000.0,
+            clock=lambda: self.now,
             approve_summary=lambda context, summary: summary == "done",
+            waker=self.waker,
         )
         self.addCleanup(host.close)
         self.host = host
         self.router = host.router
         self.router.enroll_lead("boss-token", "build")
         host.tokens["boss"] = "boss-token"
+        self.router.enroll_lead("exec-token", "executive")
+        host.tokens["exec"] = "exec-token"
 
     def serve(self, worker_start=3):
         self.host.identity.bind("boss", UID, process(101, 2), 60)
+        self.host.identity.bind("exec", UID, process(103, 6), 60)
+        if self.waker:
+            self.session.generation = self.host.identity.current("boss")
+            self.waker.bind("boss", "th", self.session.generation)
         if worker_start is not None:  # None: there is no worker process to bind
             self.host.identity.bind("ann", UID, process(102, worker_start), 60)
         self.service = self.host.serve()
@@ -451,6 +500,282 @@ class ServiceTest(unittest.TestCase):
             self.open_reasons(task), ["incident_wake:inc-1", "wake_unavailable"]
         )
         self.assertNotEqual(self.router.show(task)["state"], "completed")
+
+    def inbox(self, peer=None):
+        return self.ok(peer or self.lead, "inbox")["incidents"]
+
+    def delivered_to_lead(self):
+        return self.router.db.execute(
+            "SELECT count(*) FROM inbox WHERE recipient='boss'"
+        ).fetchone()[0]
+
+    def test_lead_readiness_delivers_once_and_inbox_survives_restart(self):
+        task, attempt = self.dispatched()
+        self.supervise()
+        self.broker.pump()
+        self.assertEqual(self.delivered_to_lead(), 0)  # not ready yet
+        self.ok(self.lead, "ready")
+        self.broker.pump()
+        delivered = self.delivered_to_lead()
+        self.assertGreater(delivered, 0)
+        wanted = [
+            {
+                "incident_id": "inc-1",
+                "task_id": task,
+                "attempt_id": attempt,
+                "pickable": True,
+            }
+        ]
+        before = self.router.show(task)
+        self.assertEqual(self.inbox(), wanted)
+        self.assertEqual(self.inbox(), wanted)  # reading consumes nothing
+        self.assertEqual(self.router.show(task), before)  # and approves nothing
+        self.restart(worker_start=3)
+        self.assertEqual(self.inbox(), wanted)
+        self.ok(self.lead, "ready")
+        self.broker.pump()
+        self.assertEqual(self.delivered_to_lead(), delivered)  # no replay
+        self.ok(self.lead, "pickup", incident_id="inc-1", attempt_id=attempt)
+        self.assertEqual(self.inbox(), [])
+        self.restart(worker_start=3)
+        self.assertEqual(self.inbox(), [])
+
+    def notices(self, task):
+        return sorted(
+            (e["reason"], e["status"], e["failures"])
+            for e in self.router.show(task)["escalations"]
+            if e["resolved_at"] is None
+        )
+
+    def ready_with_two_pending(self):
+        task, _ = self.dispatched()
+        self.supervise()
+        self.ok(self.lead, "ready")
+        self.assert_notices(task, "pending", 0)
+        return task
+
+    def assert_notices(self, task, status, rows):
+        self.assertEqual(
+            self.notices(task),
+            [("incident_wake:inc-1", status, 0), ("wake_unavailable", status, 0)],
+        )
+        self.assertEqual(self.delivered_to_lead(), rows)
+
+    def assert_held_until_fresh_ready(self, task, peer=None):
+        for _ in range(4):  # more passes than there are retries
+            self.broker.pump()
+        self.assert_notices(task, "pending", 0)
+        self.ok(peer or self.lead, "ready")
+        self.broker.pump()
+        self.assert_notices(task, "delivered", 2)
+
+    def test_unbind_after_ready_holds_notifications(self):
+        task = self.ready_with_two_pending()
+        self.host.identity.unbind("boss")
+        self.broker.pump()
+        self.assert_notices(task, "pending", 0)
+        # The same process bound again is a new binding, not the ready one.
+        self.host.identity.bind("boss", UID, process(101, 2), 60)
+        self.assert_held_until_fresh_ready(task)
+
+    def test_rebind_after_ready_holds_notifications(self):
+        task = self.ready_with_two_pending()
+        self.procs.table[104] = (7, UID, {})
+        self.host.identity.bind("boss", UID, process(104, 7), 60)
+        self.assert_held_until_fresh_ready(task, Peer(104, UID))
+
+    def test_same_process_rebind_after_ready_holds_notifications(self):
+        task = self.ready_with_two_pending()
+        before = self.host.identity.authenticate(self.lead)
+        self.host.identity.bind("boss", UID, process(101, 2), 60)
+        after = self.host.identity.authenticate(self.lead)
+        # Same pid, start and expiry: only the binding tells them apart.
+        self.assertNotEqual(before.pop("binding"), after.pop("binding"))
+        self.assertEqual(before, after)
+        self.assert_held_until_fresh_ready(task)
+
+    def test_broker_restart_after_ready_holds_notifications(self):
+        task = self.ready_with_two_pending()
+        self.restart(worker_start=3)
+        self.assert_held_until_fresh_ready(task)
+
+    def test_lease_expiry_after_ready_holds_notifications(self):
+        task = self.ready_with_two_pending()
+        self.now += 60
+        self.broker.pump()
+        self.assert_notices(task, "pending", 0)
+        self.assertEqual(self.call(self.lead, "ready")["reason"], "lease-expired")
+        self.host.identity.bind("boss", UID, process(101, 2), 60)
+        self.assert_held_until_fresh_ready(task)
+
+    def two_deferred_wakes(self):
+        """Both notifications delivered to the inbox, their wakes behind a draft."""
+        self.session = LeadSession()
+        self.restart(worker_start=3)  # the same host, now with a waker
+        task = self.ready_with_two_pending()
+        self.broker.pump()
+        self.assert_notices(task, "delivered", 2)
+        rows = self.waker.db.execute("SELECT status FROM wakes").fetchall()
+        self.assertEqual(rows, [("pending",), ("pending",)])
+        self.assertEqual(self.session.calls, [])
+        self.session.draft = False  # clear, from here on
+        return task
+
+    def assert_wakes_held(self):
+        for _ in range(2):
+            self.assertEqual(
+                list(self.waker.recheck().values()), ["deferred", "deferred"]
+            )
+        self.assertEqual(self.session.calls, [])
+
+    def assert_wakes_once_after_ready(self):
+        self.assert_wakes_held()
+        self.ok(self.lead, "ready")
+        self.assertEqual(list(self.waker.recheck().values()), ["sent", "sent"])
+        self.assertEqual(self.waker.recheck(), {})
+        self.broker.pump()
+        self.assertEqual(self.session.calls, ["th", "th"])
+        self.assertEqual(self.delivered_to_lead(), 2)
+
+    def test_deferred_wakes_are_held_after_unbind(self):
+        self.two_deferred_wakes()
+        self.host.identity.unbind("boss")
+        self.assert_wakes_held()
+        self.host.identity.bind("boss", UID, process(101, 2), 60)
+        self.assert_wakes_once_after_ready()
+
+    def test_deferred_wakes_are_held_after_lease_expiry(self):
+        self.two_deferred_wakes()
+        self.now += 60
+        self.assert_wakes_held()
+        self.host.identity.bind("boss", UID, process(101, 2), 60)
+        self.assert_wakes_once_after_ready()
+
+    def test_deferred_wakes_are_held_after_broker_restart(self):
+        self.two_deferred_wakes()
+        self.restart(worker_start=3)
+        self.assert_wakes_once_after_ready()
+
+    def test_deferred_wakes_are_held_after_same_process_reenrollment(self):
+        self.two_deferred_wakes()
+        self.host.identity.bind("boss", UID, process(101, 2), 60)
+        self.assert_wakes_once_after_ready()
+
+    def replace_lead(self):
+        """Another process takes the role and says ready; the session is not rebound."""
+        self.procs.table[104] = (7, UID, {})
+        self.host.identity.bind("boss", UID, process(104, 7), 60)
+        self.ok(Peer(104, UID), "ready")
+
+    def replace_lead_during_state_lookup(self):
+        lookup = self.session.thread_state
+
+        def replaced(thread):
+            self.session.thread_state = lookup  # once
+            self.replace_lead()
+            return lookup(thread)
+
+        self.session.thread_state = replaced
+
+    def test_replacement_lead_cannot_wake_the_old_session(self):
+        self.two_deferred_wakes()
+        self.replace_lead()
+        self.assert_wakes_held()
+        self.broker.pump()
+        self.assertEqual(self.session.calls, [])
+        # Binding the new process does not move a wake made for the old one.
+        self.waker.bind("boss", "th-2", self.host.identity.current("boss"))
+        self.assertEqual(list(self.waker.recheck().values()), ["stale", "stale"])
+        self.assertEqual(self.session.calls, [])
+
+    def test_replacement_during_a_retry_lookup_sends_nothing(self):
+        self.two_deferred_wakes()
+        self.replace_lead_during_state_lookup()
+        self.assert_wakes_held()
+
+    def test_replacement_during_the_first_lookup_sends_nothing(self):
+        self.session = LeadSession()
+        self.restart(worker_start=3)
+        task = self.ready_with_two_pending()
+        self.session.draft = False
+        self.replace_lead_during_state_lookup()
+        self.broker.pump()
+        # The new lead gets both messages. The first wake waits on the old
+        # session; the second is stale and was never recorded.
+        self.assert_notices(task, "delivered", 2)
+        rows = self.waker.db.execute("SELECT status FROM wakes").fetchall()
+        self.assertEqual(rows, [("pending",)])
+        self.assertEqual(list(self.waker.recheck().values()), ["deferred"])
+        self.assertEqual(self.session.calls, [])
+
+    def test_replacement_worker_cannot_wake_the_old_session(self):
+        self.session = LeadSession()
+        self.restart(worker_start=3)
+        self.session.generation = self.host.identity.current("ann")
+        self.waker.bind("ann", "th-ann", self.session.generation)
+        self.dispatched()
+        self.session.draft = False
+        self.procs.table[105] = (9, UID, {})
+        self.host.identity.bind("ann", UID, process(105, 9), 60)
+        self.assertEqual(list(self.waker.recheck().values()), ["deferred"])
+        self.assertEqual(self.session.calls, [])
+        self.host.identity.bind("ann", UID, process(102, 3), 60)
+        self.assertEqual(list(self.waker.recheck().values()), ["sent"])
+        self.assertEqual(self.session.calls, ["th-ann"])
+
+    def test_inbox_belongs_to_the_accountable_lead_only(self):
+        task, attempt = self.dispatched()
+        self.supervise()
+        other = Peer(103, UID)
+        self.ok(other, "ready")
+        self.assertEqual(self.inbox(other), [])
+        refused = self.call(other, "pickup", incident_id="inc-1", attempt_id=attempt)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(
+            self.call(self.worker, "inbox"), {"ok": False, "reason": "not-lead"}
+        )
+        self.assertEqual(
+            self.call(Peer(300, UID), "inbox")["reason"], "unverified-requester"
+        )
+        self.assertEqual(
+            self.call(self.lead, "inbox", role="executive")["reason"], "bad-request"
+        )
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_rebound_or_reused_lead_process_loses_the_inbox(self):
+        self.dispatched()
+        self.supervise()
+        self.procs.table[104] = (7, UID, {})
+        self.host.identity.bind("boss", UID, process(104, 7), 60)
+        for op in ("inbox", "ready"):
+            self.assertEqual(
+                self.call(self.lead, op)["reason"], "unverified-requester", op
+            )
+        self.assertEqual(len(self.inbox(Peer(104, UID))), 1)
+        self.procs.table[104] = (8, UID, {})  # same pid, another process
+        self.assertEqual(
+            self.call(Peer(104, UID), "inbox")["reason"], "unverified-requester"
+        )
+
+    def test_a_replaced_lead_binding_refuses_the_held_token(self):
+        self.dispatched()
+        self.supervise()
+        self.router.bindings = StaticBindings(
+            {"build": ("boss", hashlib.sha256(b"rotated").hexdigest())}
+        )
+        for op in ("inbox", "ready"):
+            self.assertEqual(self.call(self.lead, op), {"ok": False, "reason": "refused"})
+
+    def test_stale_incidents_are_listed_as_not_pickable(self):
+        task, old = self.dispatched()
+        self.supervise()
+        self.pick_up_work(task, old)
+        self.dispatch(task)
+        (entry,) = self.inbox()
+        self.assertEqual((entry["attempt_id"], entry["pickable"]), (old, False))
+        del self.procs.table[102]
+        self.restart(worker_start=None)
+        self.assertFalse(self.inbox()[0]["pickable"])
 
     def test_workers_cannot_register_or_claim_an_identity(self):
         self.assertEqual(

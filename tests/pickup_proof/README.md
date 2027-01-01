@@ -1,12 +1,18 @@
 # Isolated pickup proofs
 
-**Four consecutive disposable runs passed all three tests.** Each run recorded
+**Disabled baseline.** The private tests now use broker operations for inbox
+and lead readiness. A separate forced process replacement after the durable
+wake claim allowed a turn on the old session. Before activation the launcher
+must enforce current recipient identity atomically with dispatch. Worker
+readiness also needs to expire on lease loss, restart and replacement.
+
+Two consecutive disposable runs passed all three tests. Each run recorded
 32 access denials across the three tests. An independent check of /proc after
 each suite found zero processes under the three test UIDs, including zombies.
 The scripted tool path picked up once. Text alone left the incident open.
 A new process reading the wake ledger classified both turn replays as duplicates.
 
-The runs used lifecycle d1def02, routing 32aaec8, Codex CLI 0.180.0 and the local
+The runs used this lifecycle revision, routing 8638918, Codex CLI 0.180.0 and the local
 Python 3.12 slim image
 `sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76`.
 The launcher now enters a shared working directory before dropping privileges
@@ -86,7 +92,10 @@ Both:
 - Lead, worker and a subprocess of each get `EACCES` reading or writing the
   broker databases, checked to exist.
 - The worker, a lead subprocess and a wrong attempt cannot pick up.
-- The broker role answers an inbox question on the lead's control pipe only.
+- The bound lead signals `ready` and reads `inbox` over the broker socket. The
+  worker and a lead subprocess cannot read it, and a worker subprocess cannot
+  signal `ready`.
+- The inbox lists the open incident and drops it only after pickup.
 - Nothing under the three UIDs outlives a 15 second graceful shutdown.
 - Pickup is the router's durable record, from the bound lead process.
 
@@ -120,10 +129,6 @@ Turn only:
   over to a shared daemon, an attached TUI or an inherited session.
 - **Conversation attestation.** The broker authenticates the launcher process.
   That a call came from this thread and turn rests on the launcher's own check.
-- **Lead inbox.** The broker has no operation that gives a lead its incident ID.
-  The broker role reads the router inbox with the lead's token.
-- **Lead idle signal.** The broker's `ready` is for workers only; the broker role
-  sets the lead idle directly.
 
 `CodexAppServerWake` therefore stays a disabled candidate. A pass does not enable it.
 
@@ -141,8 +146,8 @@ Recheck these behaviors when upgrading the app-server.
 
 ## Other limits
 
-- The routing copy is whatever is staged; the intended commit 32aaec8 is not
-  enforced.
+- The routing copy is whatever is staged. It must have `lead_ready` and
+  `lead_incidents`, which 32aaec8 does not; the revision is not enforced.
 - `yaml` is staged but nothing in these proofs imports it.
 - Nothing here exercises Herdr Core, `Manager`, a real model, approvals or
   `turn/steer`.

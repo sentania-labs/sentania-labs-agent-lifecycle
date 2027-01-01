@@ -266,13 +266,10 @@ class Launcher:
             raise RuntimeError("uncorrelated tool call")
         name, arguments = params["tool"], params["arguments"]
         if name == "read_inbox" and arguments == {}:
-            # MISSING PRIMITIVE: the broker has no inbox operation, so the host
-            # reads the router inbox for the lead.
-            self.channel.send({"ask": "inbox"})
-            found = self.channel.receive(30)["answer"]
-            seen = broker_call(self.broker, "inspect", {"task_id": found["task_id"]})
-            ok = seen["ok"]
-            answer = {**found, "attempt_id": seen["result"]["attempt_id"]} if ok else seen
+            answer = broker_call(self.broker, "inbox", {})
+            ok = answer["ok"] and len(answer["result"]["incidents"]) == 1
+            if ok:
+                answer = answer["result"]["incidents"][0]
         elif name == "pickup_incident" and set(arguments) == {"incident_id", "attempt_id"}:
             answer = broker_call(self.broker, "pickup", arguments)
             ok = answer["ok"]

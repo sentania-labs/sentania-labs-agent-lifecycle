@@ -37,6 +37,7 @@ OPERATIONS = {
     "authorize": (("task_id", "revision", "note"), ()),
     "assign": (("task_id", "revision", "assignee"), ()),
     "ready": ((), ()),
+    "inbox": ((), ()),
     "report": (
         ("task_id", "attempt_id", "revision", "kind", "evidence"),
         ("report_key",),
@@ -97,6 +98,7 @@ class ProcessBindings:
         self.procs = procs
         self.clock = clock
         self._bound = {}
+        self._bindings = 0  # numbers each bind, so a rebinding is never the old one
 
     def bind(self, name, uid, process, ttl):
         if uid in (0, os.getuid()):  # it could open the databases itself
@@ -109,7 +111,13 @@ class ProcessBindings:
             for other, bound in self._bound.items()
         ):
             raise Denied("shared-process")
-        self._bound[name] = (uid, process, self.clock() + ttl)
+        self._bindings += 1
+        self._bound[name] = (uid, process, self.clock() + ttl, self._bindings)
+
+    def binding(self, name):
+        """Which bind of this name is in force, or None."""
+        bound = self._bound.get(name)
+        return bound[3] if bound else None
 
     def unbind(self, name):
         self._bound.pop(name, None)
@@ -125,9 +133,9 @@ class ProcessBindings:
         if info is None or info.uid != peer.uid:
             return None
         process = {"boot": boot, "pid": peer.pid, "start": info.start}
-        for name, (uid, bound, expires) in self._bound.items():
+        for name, (uid, bound, expires, binding) in self._bound.items():
             if uid == peer.uid and bound == process:
-                return {"name": name, **process, "expires": expires}
+                return {"name": name, **process, "expires": expires, "binding": binding}
         return None
 
     def current(self, name):
@@ -271,8 +279,10 @@ class Host:
             approve_summary=approve_summary,
         )
         self.router = routing.router
-        if waker is not None:  # a wake is only for work still waiting
-            waker.eligible = self.router.wake_eligible
+        self.broker = None  # until serve(): nothing may be woken
+        self.waker = waker
+        if waker is not None:  # asked again before every send, retries included
+            waker.eligible = self._wake_eligible
         self.dispatches = DispatchStore(self.databases.path("dispatch.db"))
         self.router.process_check = dispatched_process(self.identity, self.dispatches)
         for name in ("tasks.db", "dispatch.db"):
@@ -286,6 +296,22 @@ class Host:
         )
         # The broker copies the tokens, so it is made once they are all known.
         self._parts = (routing, transport, teams, verify, clock)
+
+    def _wake_eligible(self, key, recipient):
+        """False retires the wake; None keeps it deferred."""
+        waiting = self.router.wake_eligible(key, recipient)
+        if waiting is not True:
+            return waiting
+        # The waker asks after its state lookup and has just confirmed that this
+        # is still the session it looked up.
+        session = self.waker.sessions.get(recipient)
+        if (
+            self.broker is None
+            or not session
+            or not self.broker.wake_allowed(str(key), recipient, session[1])
+        ):
+            return None
+        return True
 
     def serve(self):
         """After enrollment: the broker and service over the tokens so far."""

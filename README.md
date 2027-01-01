@@ -206,6 +206,15 @@ Check each against a disposable Core before relying on the manager.
   `ProcessBindings.bind` calls by the host. It refuses an agent that shares its uid.
 - A caller must be the bound process itself. A harness's tool subprocess is refused,
   because no independent per-conversation attestation exists yet.
+- A bound lead uses `ready` to receive notifications and `inbox` to list its role's open
+  incidents: incident, task and attempt identifiers and `pickable`. Reading consumes
+  nothing and approves nothing.
+- A lead's `ready` holds only for that binding, process and lease, in the running broker.
+  After an unbind, rebind, expiry or restart, notifications stay pending until it says
+  `ready` again. A deferred wake for a notification is checked the same way on every retry,
+  and only when the waker was given to `Host`.
+- Such a waker's session must be bound with the agent's process generation
+  (`identity.current(name)`). It wakes nothing while another process holds the name.
 - `hc` sends are unsupported. `CodexAppServerWake` is a disabled candidate.
 - The host must call `pump`, `deliver_returns` and `export`. Nothing schedules them.
 
