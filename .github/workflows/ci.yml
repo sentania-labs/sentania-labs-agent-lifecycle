@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Pull requests run only when the branch is in this repository, not a fork.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Create venv
+        run: python3 -m venv "$RUNNER_TEMP/venv"
+
+      - name: Install PyYAML
+        run: '"$RUNNER_TEMP/venv/bin/python" -m pip install --only-binary=:all: PyYAML==6.0.2'
+
+      # Fake Core only: no real hc. The unit file is checked with
+      # `systemd-analyze verify`, which starts nothing; that test skips itself
+      # if the tool is missing or cannot initialize.
+      - name: Test
+        run: '"$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -v'

@@ -1,0 +1,44 @@
+# Configuration examples only. Every role is disabled; nothing here grants or
+# changes a privilege until an operator enables it. Replace paths and models.
+version: 1
+roles:
+  lead:
+    harness: claude
+    cwd: /srv/agents/lead
+    model: claude-opus-5-6
+    sandbox: unsandboxed
+    approval: on-request
+    space: ops
+    tab: lead
+    enabled: false
+    resume: resume
+  lab-admin:
+    harness: claude
+    cwd: /srv/agents/lab-admin
+    model: claude-sonnet-5-6
+    sandbox: unsandboxed
+    approval: on-request
+    space: ops
+    tab: lab-admin
+    enabled: false
+    resume: resume
+  slacker:
+    harness: codex
+    cwd: /srv/agents/slacker
+    model: your-codex-model
+    sandbox: workspace-write
+    approval: on-request
+    space: ops
+    tab: slacker
+    enabled: false
+    resume: fresh
+  slack-responder:
+    harness: codex
+    cwd: /srv/agents/slack-responder
+    model: your-codex-model
+    sandbox: workspace-write
+    approval: never
+    space: ops
+    tab: slack-responder
+    enabled: false
+    resume: fresh

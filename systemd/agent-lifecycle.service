@@ -1,0 +1,20 @@
+[Unit]
+Description=Herdr agent lifecycle manager
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONPATH=%h/.local/share/agent-lifecycle
+ExecStart=/usr/bin/python3 -B -m agent_lifecycle run --config %h/.config/agent-lifecycle/agents.yaml --state-dir %h/.agent-lifecycle
+Restart=on-failure
+RestartSec=10
+# Exit 2 is a configuration or state error that a restart cannot fix.
+RestartPreventExitStatus=2
+# An hc call may start Herdr Core inside this unit's cgroup. Stopping the
+# manager must never take Core or its terminals with it.
+KillMode=process
+
+[Install]
+WantedBy=default.target
