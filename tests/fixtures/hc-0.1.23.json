@@ -1,0 +1,32 @@
+{
+  "note": "Hand-written to the hc 0.1.23 `ls --all` envelope. Not captured from a live Core; all values are made up.",
+  "get": {
+    "t1": {
+      "address": "t1",
+      "state": "live",
+      "labels": {},
+      "foreground": {"pid": 5, "argv": ["sh"], "cwd": "/"},
+      "status": null
+    }
+  },
+  "ls": {
+    "hidden_zero": {"terminals": [{"address": "t1"}], "hidden_finished": 0},
+    "hidden_positive": {"terminals": [{"address": "t1"}], "hidden_finished": 3}
+  },
+  "ls_malformed": {
+    "negative count": {"terminals": [], "hidden_finished": -1},
+    "boolean true": {"terminals": [], "hidden_finished": true},
+    "boolean false": {"terminals": [], "hidden_finished": false},
+    "float count": {"terminals": [], "hidden_finished": 1.0},
+    "string count": {"terminals": [], "hidden_finished": "1"},
+    "null count": {"terminals": [], "hidden_finished": null},
+    "list count": {"terminals": [], "hidden_finished": []},
+    "count without terminals": {"hidden_finished": 1},
+    "unknown key": {"terminals": [], "hidden_finished": 0, "truncated": false},
+    "misspelt key": {"terminals": [], "hidden": 0},
+    "terminals not a list": {"terminals": {}, "hidden_finished": 0},
+    "duplicate address": {"terminals": [{"address": "t1"}, {"address": "t1"}], "hidden_finished": 1},
+    "malformed address": {"terminals": [{"address": "t1 t2"}], "hidden_finished": 1},
+    "missing terminal": {"terminals": [{"address": "t9"}], "hidden_finished": 1}
+  }
+}

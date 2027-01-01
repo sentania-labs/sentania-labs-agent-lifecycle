@@ -13,6 +13,9 @@ from agent_lifecycle.state import StateError, Store
 
 from .fakes import Case
 
+with open(os.path.join(os.path.dirname(__file__), "fixtures", "hc-0.1.23.json")) as _handle:
+    HC_0_1_23 = json.load(_handle)
+
 
 class F1DuplicateRecovery(Case):
     def omitted(self, manager):
@@ -236,6 +239,28 @@ class F4UntrustedObservations(Case):
         for name, (listing, records) in cases.items():
             with self.subTest(name), self.assertRaises(CoreUnavailable):
                 self.client(listing, records).terminals()
+
+    def test_hc_0_1_23_listings(self):
+        for name, listing in HC_0_1_23["ls"].items():
+            with self.subTest(name):
+                core = self.client(listing, HC_0_1_23["get"])
+                self.assertEqual([t.address for t in core.terminals()], ["t1"])
+        for name, listing in HC_0_1_23["ls_malformed"].items():
+            with self.subTest(name), self.assertRaises(CoreUnavailable):
+                self.client(listing, HC_0_1_23["get"]).terminals()
+
+    def test_hidden_finished_is_not_evidence_of_termination(self):
+        self.core.run_error = "before"
+        self.manager().reconcile()
+        launch = self.record()["launch"]
+        self.core.run_error = None
+        self.core.terminals = self.client(
+            {"terminals": [], "hidden_finished": 3}, {}
+        ).terminals
+        self.clock.now += 10_000
+        self.assertEqual(self.condition(self.manager().reconcile()), "uncertain")
+        self.assertEqual(self.record()["launch"], launch)
+        self.assertEqual(self.core.runs, [])
 
     def test_core_pid_must_match_the_real_process(self):
         manager = self.manager()

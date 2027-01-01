@@ -167,8 +167,11 @@ summary, not on a test against Core.
 
 Check each against a disposable Core before relying on the manager.
 
-1. `hc ls --all` prints a JSON list, or exactly `{"terminals": [...]}`, with
-   `address`, and includes finished terminals.
+1. `hc ls --all` prints a JSON list, exactly `{"terminals": [...]}`, or (hc
+   0.1.23) exactly `{"terminals": [...], "hidden_finished": N}` with a
+   non-negative integer `N`. Entries have `address`, and finished terminals are
+   included. Any it hides are only counted, which is never evidence that an
+   instance ended.
 2. `hc get` prints `address`, `state` (`live`/`finished`) and `labels` (present
    even when empty). Live records also have `foreground` (null, or
    `pid`, `argv`, `cwd`) and may have `status{app,state}`. A stricter or

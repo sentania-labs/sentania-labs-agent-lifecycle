@@ -33,7 +33,11 @@ def running(pid):
         return False
 
 if verb == "ls":
-    print(json.dumps([{{"address": address}} for address in data]))
+    listing = [{{"address": address}} for address in data]
+    hidden = os.path.join(home, "hidden_finished")
+    if os.path.exists(hidden):
+        listing = {{"terminals": listing, "hidden_finished": int(open(hidden).read())}}
+    print(json.dumps(listing))
 elif verb == "get":
     if args[0] not in data:
         sys.exit(3)
@@ -123,6 +127,16 @@ class CliTest(Case):
         self.assertTrue(self.cli("status")[1]["roles"]["lead"]["manual_stop"])
         self.assertEqual(self.cli("start", "lead")[1]["roles"]["lead"]["condition"], "launching")
         self.assertEqual(self.cli("stop", "nobody")[0], 2)
+
+    def test_reconciles_with_a_hidden_finished_count(self):
+        for count in (0, 3):
+            with self.subTest(count=count):
+                with open(os.path.join(self.root, "hidden_finished"), "w") as handle:
+                    handle.write(str(count))
+                self.cli("reconcile")
+                code, result = self.cli("reconcile")
+                self.assertEqual((code, result["roles"]["lead"]["condition"]), (0, "running"))
+                self.assertEqual(len(HcCore(self.hc).terminals()), 1)
 
     def test_concurrent_processes_launch_once(self):
         running = [

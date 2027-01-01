@@ -138,8 +138,15 @@ class HcCore:
         if result.returncode != 0:
             raise CoreUnavailable(f"hc ls: exit {result.returncode}")
         listing = self._json(result, "ls")
-        if isinstance(listing, dict) and set(listing) == {"terminals"}:
-            listing = listing["terminals"]
+        if isinstance(listing, dict):
+            keys = set(listing)
+            if keys == {"terminals", "hidden_finished"}:
+                # Only checked: a count names no instance, so it ends nothing.
+                count = listing["hidden_finished"]
+                if type(count) is int and count >= 0:
+                    listing = listing["terminals"]
+            elif keys == {"terminals"}:
+                listing = listing["terminals"]
         if not isinstance(listing, list):
             raise CoreUnavailable("hc ls: unexpected shape")
         addresses = [e.get("address") if isinstance(e, dict) else None for e in listing]
