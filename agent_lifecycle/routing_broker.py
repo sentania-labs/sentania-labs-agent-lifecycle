@@ -195,6 +195,55 @@ class DispatchStore:
         self.db.close()
 
 
+def dispatched_process(identity, dispatches):
+    """For CommitmentRouter.process_check: the kernel's answer now against the
+    binding persisted at dispatch. After a restart, unbound means no."""
+
+    def check(task_id, attempt_id, recipient):
+        current = identity.current(recipient)
+        return bool(current) and dispatches.get(task_id, attempt_id) == (
+            recipient,
+            *(current[key] for key in GENERATION),
+        )
+
+    return check
+
+
+class IncidentRouting:
+    """The supervisor's view of the router. Correlation and pickup live in the router."""
+
+    def __init__(self, router, dispatches, registrar):
+        self.router = router
+        self.dispatches = dispatches
+        self.registrar = registrar
+
+    def correlate(self, worker, incident_id, process):
+        """Only the one attempt that was dispatched to this exact process."""
+        if not process:
+            return
+        wanted = (worker, *(process[key] for key in GENERATION))
+        matches = [
+            pair
+            for pair in self.router.live_attempts(worker)
+            if self.dispatches.get(*pair) == wanted
+        ]
+        if len(matches) == 1:  # none or several: nothing is guessed
+            self.router.correlate_incident(
+                incident_id, worker, *matches[0], registrar=self.registrar
+            )
+
+    def picked_up(self, incident_id):
+        return self.router.incident_picked_up(incident_id)
+
+    def may_pick_up(self, incident_id):
+        return self.router.may_pick_up(incident_id)
+
+    def settle(self, incident_id, owner, resolved=False):
+        self.router.settle_incident(
+            incident_id, owner, resolved, registrar=self.registrar
+        )
+
+
 class _Guard:
     """The only transport the router is ever given."""
 
@@ -443,6 +492,170 @@ class RoutingBroker:
         if _disposition(result) is None:
             raise Denied(permit.reason or "report-rejected")
 
+    # Commitments. These need a router built with CommitmentRouter; the router
+    # rechecks leadership inside each write.
+
+    def open(
+        self,
+        credential,
+        role,
+        payload,
+        criteria,
+        authority,
+        dedupe_key,
+        deadline,
+        grant=None,
+        parent=None,
+        parent_revision=None,
+    ):
+        name = self.__caller(credential)
+        if role not in self.__teams:
+            raise Denied("unrelated")
+        task_id = self.__routed(
+            "open_commitment",
+            self.__tokens[name],
+            role=role,
+            grant=grant,
+            payload=payload,
+            criteria=criteria,
+            authority=authority,
+            dedupe_key=dedupe_key,
+            deadline=deadline,
+            parent=parent,
+            parent_revision=parent_revision,
+        )
+        return self.__metadata(self.__task(task_id))
+
+    def depend(self, credential, task_id, revision, name, detail):
+        lead, _ = self.__lead(credential, task_id, revision)
+        self.__routed(
+            "add_dependency", self.__tokens[lead], task_id, revision, name, detail
+        )
+        return self.__metadata(self.__task(task_id))
+
+    def satisfy(self, credential, task_id, revision, name, evidence):
+        lead, _ = self.__lead(credential, task_id, revision)
+        self.__routed(
+            "satisfy_dependency",
+            self.__tokens[lead],
+            task_id,
+            revision,
+            name,
+            evidence,
+        )
+        return self.__metadata(self.__task(task_id))
+
+    def ask(
+        self,
+        credential,
+        task_id,
+        revision,
+        ref,
+        question,
+        recommendation,
+        alternatives,
+        consequence,
+        continuing,
+    ):
+        name = self.__caller(credential)
+        if name != self.__team(self.__task(task_id))[0]:
+            raise Denied("not-lead")
+        # The router checks the revision after it has recognized an exact retry.
+        self.__routed(
+            "raise_decision",
+            self.__tokens[name],
+            task_id,
+            revision,
+            ref,
+            question=question,
+            recommendation=recommendation,
+            alternatives=alternatives,
+            consequence=consequence,
+            continuing=continuing,
+        )
+        return self.__metadata(self.__task(task_id))
+
+    def waive(self, credential, task_id, revision, child, reason):
+        name, _ = self.__lead(credential, task_id, revision)
+        self.__routed(
+            "waive_child", self.__tokens[name], task_id, revision, child, reason
+        )
+        return self.__metadata(self.__task(task_id))
+
+    def close(self, credential, task_id, revision, evidence, summary=None):
+        """The accountable lead verifies the outcome. The return is the host's job."""
+        if self.__routing.busy:
+            raise Denied("report-in-progress")
+        name, _ = self.__lead(credential, task_id, revision)
+        if not evidence:
+            raise Denied("missing-evidence")
+
+        def recheck(context):
+            expected = (task_id, 0, name, revision)
+            keys = ("task", "attempt", "agent", "revision")
+            if tuple(context[key] for key in keys) != expected:
+                raise Denied("context-mismatch")
+            if self.__caller(credential) != name:
+                raise Denied("identity-changed")
+
+        with self.__routing.permitting(recheck) as permit:
+            try:
+                self.__router.close_commitment(
+                    self.__tokens[name], task_id, revision, evidence, summary
+                )
+            except Exception:
+                raise Denied(permit.reason or "close-refused") from None
+        return self.__metadata(self.__task(task_id))
+
+    def pickup(self, credential, incident_id, attempt_id):
+        """The lead has a supervision incident. The router checks who and which."""
+        name = self.__caller(credential)
+        self.__routed("pickup_incident", self.__tokens[name], incident_id, attempt_id)
+        return {"incident_id": incident_id, "picked_up": True}
+
+    def commitment(self, credential, task_id):
+        """Identifiers and states only: no questions, answers or evidence."""
+        name = self.__caller(credential)
+        task = self.__task(task_id)
+        lead, _ = self.__team(task)
+        record = self.__routed("commitment", task_id)
+        parent = record["parent_id"]
+        above = parent is not None and self.__team(self.__task(parent))[0] == name
+        if name != lead and not above:
+            raise Denied("not-lead")
+        returned = record["return"]
+        return {
+            "task_id": record["task_id"],
+            "parent_id": parent,
+            "accountable": lead,
+            "phase": record["phase"],
+            "state": record["state"],
+            "revision": record["revision"],
+            "authority": record["authority"],
+            "deadline": record["deadline"],
+            "return_path": _shaped(record["route"], RETURN_PATH),
+            "return_status": returned and returned["status"],
+            "open_dependencies": [
+                d["name"] for d in record["dependencies"] if d["satisfied"] is None
+            ],
+            "unanswered": [
+                d["ref"] for d in record["decisions"] if d["answered"] is None
+            ],
+            "children": [
+                {"task_id": c["id"], "state": c["state"], "waived": bool(c["waived"])}
+                for c in record["children"]
+            ],
+        }
+
+    def __routed(self, operation, *args, **kwargs):
+        method = getattr(self.__router, operation, None)
+        if method is None:
+            raise Denied("commitments-unavailable")
+        try:
+            return method(*args, **kwargs)
+        except Exception:  # the router's own wording is not passed on
+            raise Denied("refused") from None
+
     # Authority
 
     def __caller(self, credential):
@@ -505,6 +718,9 @@ class RoutingBroker:
         task = self.__task(task_id)
         if name != self.__team(task)[0]:
             raise Denied("not-lead")
+        # True equals 1, so a boolean must not pass for a number.
+        if type(revision) is bool or type(task_id) is bool:
+            raise Denied("stale-revision")
         if revision != task["revision"]:
             raise Denied("stale-revision")
         return name, task
@@ -530,7 +746,21 @@ class RoutingBroker:
             )
             (history if resolved else active).append(identifier)
         deadline = _number(task["deadline"])
-        if state in CLOSED:
+        # Verified is not finished: a root stays open until its return is confirmed.
+        status = getattr(self.__router, "return_status", None)
+        returning = status(task["id"]) if status and state == "completed" else None
+        if returning and returning != "delivered":
+            state = {
+                "uncertain": "return-uncertain",
+                "failed": "return-failed",
+            }.get(returning, "verified-awaiting-return")
+            next_action = (
+                "reconcile-return"
+                if returning in ("uncertain", "failed")
+                else "await-return"
+            )
+            upcoming = [deadline]
+        elif state in CLOSED:
             next_action, upcoming = "none", []
         else:
             review = active or task.get("hold") != 0

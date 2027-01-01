@@ -15,6 +15,7 @@ import uuid
 STALE_AFTER = 60.0  # two missed 30-second ticks
 FUTURE_SKEW = 5.0
 FIELDS = {"schema_version", "instance_id", "sequence", "last_success_utc"}
+EXACT = 2**53  # integers below this survive a float metric
 
 
 def _time(text):
@@ -40,7 +41,7 @@ def _record(data):
     instance, sequence = data["instance_id"], data["sequence"]
     if data["schema_version"] != 1 or not isinstance(instance, str):
         raise ValueError("schema")
-    if type(sequence) is not int or sequence < 0:
+    if type(sequence) is not int or not 0 <= sequence < EXACT:
         raise ValueError("sequence")
     return instance, sequence, _time(data["last_success_utc"])
 
@@ -56,6 +57,8 @@ class Observer:
         self.start = None
         self.seen = None  # this observer's own baseline
         self.demonstrated = False  # has this observer seen an advance itself
+        self.process = None  # the last probe
+        self.validated = None  # [instance, generation, sequence, success seconds]
         self.incident_open, self.last, self.progressed, since = self._load()
         wall = _time(utc())
         # When observation first began: the deadline before any progress.
@@ -73,6 +76,16 @@ class Observer:
             if last is not None:
                 last = (last[0], last[1], _time(last[2]))
             progressed = data["progress"] and _time(data["progress"])
+            validated = data.get("validated")
+            if validated is not None:
+                instance, *numbers = validated
+                if not (
+                    isinstance(instance, str)
+                    and len(numbers) == 3
+                    and all(type(n) is int and 0 <= n < EXACT for n in numbers)
+                ):
+                    raise ValueError("validated")
+                self.validated = validated
             return bool(data["incident_open"]), last, progressed, _time(data["since"])
         except FileNotFoundError:
             return False, None, None, None
@@ -91,6 +104,7 @@ class Observer:
                     "last": last,
                     "progress": progressed,
                     "since": self.since.isoformat(),
+                    "validated": self.validated,
                 },
                 handle,
             )
@@ -108,7 +122,7 @@ class Observer:
     def check(self):
         now, stamp = self.monotonic(), self.utc()
         wall = _time(stamp)
-        process = self.probe()
+        process = self.process = self.probe()
         problem, advanced = None, False
         if process is None:
             problem = "unknown"
@@ -140,6 +154,7 @@ class Observer:
                     # Time spent reaching us is already part of the age.
                     self.progressed = min(record[2], wall)
                     self.progress = now - (wall - self.progressed).total_seconds()
+                    self._validate(record, wall)
                 self.seen = self.last = record
 
         age = None if self.progress is None else now - self.progress
@@ -170,6 +185,48 @@ class Observer:
             "sweep_age": age,
             "observed_utc": stamp,
         }
+
+
+    def _validate(self, record, wall):
+        """Remember the progress just accepted. A new instance gets a higher generation.
+
+        Seeding from the clock keeps it rising even if the observer's history is lost.
+        """
+        previous = self.validated
+        if previous and previous[0] == record[0]:
+            generation = previous[1]
+        else:
+            floor = previous[1] + 1 if previous else 0
+            generation = max(floor, int(wall.timestamp()))
+        success = int(self.progressed.timestamp())
+        self.validated = [record[0], generation, record[1], success]
+
+    def export(self, sample, path):
+        """Numeric metrics for the sample just checked, replaced atomically.
+
+        live is 1 running, 0 confirmed exit, -1 identity unknown. -1 also marks a
+        value that has never been validated. The monitor must age
+        observer_timestamp against its own clock to see a frozen exporter.
+        """
+        age = sample["sweep_age"]
+        _, generation, sequence, success = self.validated or (None, -1, -1, -1)
+        values = {
+            "live": -1 if self.process is None else int(self.process[0] == "running"),
+            "valid": int(sample["status"] in ("healthy", "stale")),
+            "observer_timestamp_seconds": _time(sample["observed_utc"]).timestamp(),
+            "sweep_age_seconds": -1 if age is None else age,
+            "generation": generation,
+            "sequence": sequence,
+            "last_success_timestamp_seconds": success,
+        }
+        text = "".join(f"agent_supervisor_{k} {v}\n" for k, v in values.items())
+        temporary = f"{path}.{uuid.uuid4().hex}.tmp"
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
 
 
 def evaluate(sample, now_utc):

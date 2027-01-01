@@ -131,7 +131,9 @@ class Manager(Supervisor):
         dry_run=False,
         broker=None,
         verify_evidence=None,
+        routed=None,
     ):
+        self.routed = routed
         self.broker = broker
         self.verify_evidence = verify_evidence
         self.instance_id = str(uuid.uuid4())

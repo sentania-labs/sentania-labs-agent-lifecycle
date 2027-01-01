@@ -191,6 +191,24 @@ Check each against a disposable Core before relying on the manager.
 8. A Core started by an `hc` call detaches from the caller's output pipes, and
    gives agents a usable environment despite the unit's short `PATH`.
 
+## Pilot service (isolated fixtures only)
+
+`service.py`, `wake.py` and `Observer.export` are not wired to the CLI or to any unit.
+
+- `Observer.export` writes `agent_supervisor_` metrics: `live` (1 running, 0 confirmed exit,
+  -1 identity unknown), `valid`, `observer_timestamp_seconds`, `sweep_age_seconds`, and
+  `generation`, `sequence`, `last_success_timestamp_seconds` from the last validated progress
+  (-1 if none). The generation is fixed per supervisor instance and rises across instances.
+- `Manager(routed=host.incident_routing())` ties a blocked-worker incident to the task
+  attempt dispatched to that exact process. The lead's `pickup` answers only that wake.
+
+- `service.Host` assembles it. It needs its own uid, a 0700 database directory, and explicit
+  `ProcessBindings.bind` calls by the host. It refuses an agent that shares its uid.
+- A caller must be the bound process itself. A harness's tool subprocess is refused,
+  because no independent per-conversation attestation exists yet.
+- `hc` sends are unsupported. `CodexAppServerWake` is a disabled candidate.
+- The host must call `pump`, `deliver_returns` and `export`. Nothing schedules them.
+
 ## Install (operator's decision)
 
 ```sh

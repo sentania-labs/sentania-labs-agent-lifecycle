@@ -45,6 +45,8 @@ class Denied(Exception):
 class Supervisor:
     """Mixed into Manager, which provides the store, core, roles and clock."""
 
+    routed = None  # IncidentRouting, when a router is in this process
+
     def assign(self, owner, worker):
         """Trusted operator assignment."""
         from .manager import UsageError
@@ -95,6 +97,8 @@ class Supervisor:
             incident = self._current(data, role, incident_id)
             if incident["delivery"] == "pending":
                 raise Denied("not-delivered")
+            if self.routed and not self.routed.may_pick_up(incident_id):
+                raise Denied("identity-changed")
             if incident["delivery"] != "acknowledged":
                 incident["delivery"] = "acknowledged"
                 incident["overdue"] = False  # escalation history stays
@@ -105,12 +109,15 @@ class Supervisor:
 
     def complete(self, caller, role, incident_id, evidence):
         def operation():
-            _, data = self._authorize(caller, role)
+            owner, data = self._authorize(caller, role)
             self._current(data, role, incident_id)
             if not evidence:
                 raise Denied("missing-evidence")
             if not (self.verify_evidence and self.verify_evidence(role, incident_id, evidence)):
                 raise Denied("unverified-evidence")
+            # Before the incident is dropped, so that a crash here can be retried.
+            if self.routed and not self.dry_run:
+                self.routed.settle(incident_id, owner, resolved=True)
             self._publish_escalations(data)
             del data["incidents"][role]
             self._save_supervision(data)
@@ -230,6 +237,9 @@ class Supervisor:
         data = self._supervision()
         if data["assignments"]:
             self._open_incidents(data)
+            if self.routed:
+                self._save_supervision(data)  # the incident exists before it is tied
+                self._sync_routing(data)
             self._escalate(data)
             self._save_supervision(data)
             self._deliver(data)
@@ -251,6 +261,21 @@ class Supervisor:
                 "worker_address": launch and launch["address"],
                 "worker_process": launch and launch["process"],
             }
+
+    def _sync_routing(self, data):
+        """Safe to repeat: the router ties each incident once and remembers pickup."""
+        for name, incident in data["incidents"].items():
+            owner = data["assignments"].get(name)
+            self.routed.correlate(name, incident["id"], incident["worker_process"])
+            if incident["delivery"] == "acknowledged":
+                self.routed.settle(incident["id"], owner)
+            elif owner and self.routed.picked_up(incident["id"]) == owner:
+                # The wake is answered. The incident itself stays open.
+                incident.update(
+                    delivery="acknowledged",
+                    overdue=False,
+                    deadline=self.clock() + CHECK_INTERVAL,
+                )
 
     def _escalate(self, data):
         """One event for everything that became overdue in this sweep."""
