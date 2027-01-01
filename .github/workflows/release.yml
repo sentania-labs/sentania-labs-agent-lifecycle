@@ -35,7 +35,10 @@ jobs:
             -r requirements-release.lock -d "$RUNNER_TEMP/wheels"
           .venv/bin/python -m pip install --no-index --find-links "$RUNNER_TEMP/wheels" \
             --require-hashes --no-deps --only-binary=:all: -r requirements-release.lock
-          .venv/bin/python -B -m unittest discover
+          export ROUTING_DIR="$GITHUB_WORKSPACE/ci/paired"
+          export PYTHONPATH="$GITHUB_WORKSPACE:$ROUTING_DIR"
+          sha256sum --check --strict ci/paired/SHA256SUMS
+          .venv/bin/python -B tests/run_required.py
           .venv/bin/python -B package_release.py --version "$GITHUB_REF_NAME" \
             --commit "$(git rev-parse HEAD)" --wheels "$RUNNER_TEMP/wheels" --out dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
