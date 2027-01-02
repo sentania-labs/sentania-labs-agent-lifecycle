@@ -37,9 +37,10 @@ and `--shadow` are unchanged.
 | `/etc/agent-lifecycle/run.json` | root, 0644 | below |
 | `/var/lib/agent-broker/state` | `agent-broker`, 0700 | databases, `workers.json`, `launches.json` |
 | lead token files, handoff key | `agent-broker`, 0600 | the key is at least 32 ASCII bytes, shared with the bridge |
-| `/run/agent-broker-roles` | `agent-broker:agent-roles`, 2750 | `roles.sock`, created 0660; use tmpfiles.d |
+| `/run/agent-broker-roles` | `agent-broker:agent-roles`, 2750 | `roles.sock`, created 0660, and `ready.sock`, 0600; use tmpfiles.d |
 | `/run/agent-metrics-feed` | `agent-broker:agent-metrics`, 2750 | unchanged |
 | `/var/lib/agent-roles/<role>` | `agent-role-<role>`, 0700 | cwd, `HOME`, `codex/` |
+| `/run/agent-work-release` | root, 0755 | `release.json`, see [Work release](#work-release); absent means no work |
 | `/var/lib/agent-evidence` | root, 0755 | evidence records; absent means nothing completes |
 | `/run/agent-review` | `agent-broker:agent-review`, 2750 | `reviews.json`, written 0640 for the reviewer; use tmpfiles.d |
 | `/run/agent-issuer` | root, 0755 | `issuer.sock`, created `root:agent-review`, 0660 |
@@ -65,6 +66,116 @@ and `--shadow` are unchanged.
 `approval` is `on-request` or `never`; `sandbox` is `read-only` or
 `workspace-write`. `slacker` and `slack-responder` must be `workspace-write`, and
 `slack-responder` must be `never`.
+
+## Readiness
+
+The run unit is `Type=notify`. The broker sends `READY=1` once `roles.sock` and
+`ready.sock` both listen, so role units ordered after it start only then. This
+says nothing about the roles. After starting them, ask as `agent-broker`, with
+the same `PYTHONPATH` as the unit:
+
+```sh
+python3 -m agent_lifecycle.runtime --check-ready \
+  --manifest /etc/agent-lifecycle/runtime.json \
+  --run-manifest /etc/agent-lifecycle/run.json
+```
+
+Exit 0 prints the ready roles; exit 2 prints a reason. Role units are
+`Type=exec` and may still be initializing, so one check waits for them: it asks
+again, with a fresh nonce, every half second while the broker answers
+`initializing`. The whole check is limited to 85 seconds
+(`initializing-timeout`, or `timeout` for a broker that does not answer).
+
+The broker says `initializing` only before every role has once been ready at the
+same time, with no role lost, and while every role has either not connected or is soundly bound and
+has not yet said `ready`. A role that ended, broke, lapsed or changed its
+binding is `not-ready` at once. Nothing else is retried: no identity, protocol,
+generation, replacement or malformed-reply refusal, and not a broker that is
+absent or still activating.
+
+`/run/agent-broker-roles/ready.sock` is `agent-broker`, 0600, beside the role
+socket. The check requires:
+
+- the kernel's peer credentials to be the broker uid and the `MainPID` of the
+  active `agent-broker-run.service`, and the reply's invocation to be that
+  unit's `InvocationID`, unchanged when the check ends;
+- a fresh nonce echoed back;
+- exactly the configured roles, each with a distinct process and thread, whose
+  boot id, pid, start time and uid are current and whose pid is the `MainPID` of
+  its active `agent-role@<role>.service`;
+- in the broker, for every role, an unbroken channel, a thread bound to that
+  process and an unexpired `still_ready()`.
+
+It runs `systemctl show` to read unit state. It launches no role, consumes no
+evidence and grants nothing. `still_ready()` drops a readiness that has already
+lapsed, as it does on every sweep. The answer holds at the time it was given.
+
+### Work release
+
+No work moves until both are true: every configured role is ready at once, and
+root has released this broker invocation on this boot. Until then the bridge is
+not read, so no request is granted or offered, no return is sent or reconciled,
+nothing is dispatched or woken, no review is published, the only turn asked for
+is `ready`, and every other role tool is refused (`work-not-released`) without
+being recorded. The sweep report shows `released`.
+
+All work also needs a successful recovery (the bridge read) in the latest sweep:
+offers, turns asked for, role tools (`not-recovered`, unrecorded), supervision,
+review publication, wakes and dispatch. A failed recovery discards what it
+offered. A failure, a release withdrawn, or a release that arrives after that
+step was skipped, holds all of it until a later sweep recovers. The `ready`
+handshake is never held. A sweep drops the last one's recovery as it begins; tool
+calls already queued then run after its own recovery has an outcome. Saying `ready`
+does not free an agent whose task is still claimed or being sent; the router
+first expires that claim or marks the send uncertain.
+
+Supervision is held too, because it writes to the work it watches: no incident,
+correlation, stall, escalation or event is recorded, no task changes, and no
+saved work is read for the report. What remains is health and identity: the
+readiness check, the progress feed, the connected roles and `released` in the
+sweep report, and each role's own identity and status. A first start still
+enrolls identities that do not exist yet, which the router logs. `monitor.json`
+is not written, so an unreleased broker shows the external monitor a stale or
+missing file, never an empty all-clear.
+
+The release is `/run/agent-work-release/release.json`, root's, mode 0644, in
+root's 0755 directory (tmpfiles.d:
+`d /run/agent-work-release 0755 root root -`):
+
+```json
+{"version": 1, "boot": "<boot_id>", "invocation": "<32 hex InvocationID>"}
+```
+
+It is written by a trusted root service that belongs to the deployment, not to
+this package. Neither the broker nor a role can write it. That service may run
+unattended, and must, in this order:
+
+1. establish that the deployment is authorized and that every legacy writer of
+   the production queue is stopped and cannot start again;
+2. read the invocation and boot id:
+   `systemctl show --property=InvocationID --value agent-broker-run.service` and
+   `cat /proc/sys/kernel/random/boot_id`;
+3. start each role unit (`systemctl start agent-role@<role>.service`), then
+   require this to exit 0:
+
+   ```sh
+   runuser -u agent-broker -- env PYTHONPATH=/opt/agent-broker-private/current \
+     /usr/bin/python3 -B -s -m agent_lifecycle.runtime --check-ready \
+     --manifest /etc/agent-lifecycle/runtime.json \
+     --run-manifest /etc/agent-lifecycle/run.json
+   ```
+4. write a new file in the same directory and rename it into place.
+
+A restart in between leaves a release naming the old invocation, which opens
+nothing. The broker cannot check step 1. It requires current readiness itself
+before it opens.
+
+The file is read each time, so removing it closes the gate. A role lost after
+the gate opened leaves it open, for the incident and stalled-lead handling. A
+replacement process closes it until every role is ready again, under the same
+release. A broker restart starts closed and needs a new release. A role that
+never becomes ready holds all work, including other teams', with deadline sweeps
+and the watch on new bridge requests. `--check-ready` releases nothing.
 
 ## Admission and generation
 

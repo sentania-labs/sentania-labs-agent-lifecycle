@@ -12,6 +12,9 @@ replaces nothing. It only reads which returns are still owed.
 
 --run is explicit and also reads a second root-owned file. See run.py.
 
+--check-ready asks the running --run broker whether every role is ready, waiting
+only while the broker says it is initializing. It writes nothing and launches no role; it only asks systemd to show unit state.
+
 The observer here shares this process, so it is not an independent judge: the
 monitor must age observer_timestamp_seconds against its own clock.
 """
@@ -27,6 +30,7 @@ import signal
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -110,6 +114,31 @@ class System:
             parent = int(handle.read().rsplit(b")", 1)[1].split()[1])
         return (groups[0][3:] if len(groups) == 1 else None), parent
 
+    # Used only by --check-ready.
+
+    ready_timeout = 85.0  # the whole check, retries included; under 90 seconds
+
+    def service(self, name, timeout):
+        """(ActiveState, MainPID, InvocationID), read from systemd."""
+        shown = subprocess.run(
+            [
+                "/usr/bin/systemctl",
+                "show",
+                "--property=ActiveState,MainPID,InvocationID",
+                "--",
+                name,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=True,
+            env={"LC_ALL": "C"},
+        )
+        fields = dict(
+            line.split("=", 1) for line in shown.stdout.decode("ascii").splitlines()
+        )
+        return fields["ActiveState"], int(fields["MainPID"]), fields["InvocationID"]
+
     def commitments(self):
         from commitment_broker import CommitmentBroker
 
@@ -121,6 +150,9 @@ class System:
 
         return seal, unseal
 
+    # Root's. A trusted deployment service writes the work release here; nothing
+    # in this package does.
+    release_dir = "/run/agent-work-release"
     # Root's. Only the issuer writes here, on a reviewer's approval.
     evidence_dir = "/var/lib/agent-evidence"
     # Root's, managed outside this package; nothing here writes them.
@@ -446,6 +478,9 @@ def parser():
     mode.add_argument("--check", action="store_true", help="validate only")
     mode.add_argument("--shadow", action="store_true", help="observe and export only")
     mode.add_argument("--run", action="store_true", help="serve the role services")
+    mode.add_argument(
+        "--check-ready", action="store_true", help="ask the running broker once"
+    )
     top.add_argument("--manifest", default=DEFAULT_MANIFEST)
     top.add_argument("--run-manifest", default="/etc/agent-lifecycle/run.json")
     top.add_argument("--interval", type=float, default=10.0)
@@ -470,6 +505,12 @@ def main(argv=None, system=None):
         if options.check:
             check(manifest, system)
             emit({"ok": True, "roles": sorted(manifest.roles)})
+            return 0
+        if options.check_ready:
+            from . import run
+
+            roles = run.check_ready(manifest, options.run_manifest, system)
+            emit({"ok": True, "roles": roles})
             return 0
         stop = threading.Event()
         for number in (signal.SIGTERM, signal.SIGINT):

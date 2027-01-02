@@ -27,6 +27,9 @@ digest, returned to that caller and kept nowhere.
 Every step of a sweep is isolated: a failed step is reported and withholds the
 progress record, but does not close a channel, which would end its held prompts.
 Closing the runtime does end every app-server it serves.
+
+Once both sockets listen, the broker tells systemd READY=1. `check_ready` asks
+the running broker, once, whether every configured role is ready now.
 """
 
 import contextlib
@@ -53,6 +56,7 @@ from .evidence import (
 )
 from .launcher import Launcher
 from .observer import Observer
+from .process import Processes
 from .runtime import (
     OBSERVER,
     PROGRESS,
@@ -62,6 +66,7 @@ from .runtime import (
     _token,
     _trusted,
     _unique,
+    _unprivileged,
     check,
 )
 from .routing_broker import GENERATION
@@ -103,6 +108,26 @@ SANDBOXES = ("read-only", "workspace-write")
 CONFINED = ("slacker", "slack-responder")
 SOCKET_DIR_MODE = 0o2750  # the role group connects; only the broker creates
 UNIT = "/system.slice/agent-role@{}.service"
+ROLE_SERVICE = "agent-role@{}.service"
+BROKER_SERVICE = "agent-broker-run.service"
+READY_SOCKET = "ready.sock"  # beside the role socket, for the broker's uid alone
+READY_REQUEST_LIMIT = 256
+READY_REPLY_LIMIT = 65536
+READY_RETRY = 0.5  # seconds between asks while the broker says it is initializing
+NONCE = re.compile(r"[0-9a-f]{64}\Z")
+RELEASE = "release.json"  # root's, in System.release_dir; see gate_open
+# Held until work is released, supervision included: it writes to the work it
+# watches. Only the `ready` handshake, and of the role tools only `ready`, is not.
+GATED_STEPS = (
+    "recovery",
+    "incidents",
+    "leads",
+    "review",
+    "ask",
+    "dispatch",
+    "wake",
+)
+INVOCATION = re.compile(r"[0-9a-f]{32}\Z")
 WORKERS = "workers.json"
 WAKES = "wakes.db"
 REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,74}\Z")  # it is put into a prompt
@@ -235,6 +260,7 @@ def load(path, manifest, system):
         and _id(data["bridge_uid"]),
         "bad-manifest",
     )
+    _require(os.path.basename(data["role_socket"]) != READY_SOCKET, "bad-manifest")
     uids = {role["uid"] for role in manifest.roles.values()}
     _require(
         data["bridge_uid"] != manifest.broker_uid and data["bridge_uid"] not in uids,
@@ -321,6 +347,186 @@ def load(path, manifest, system):
     )
 
 
+def ready_path(config):
+    return os.path.join(os.path.dirname(config.role_socket), READY_SOCKET)
+
+
+def notify_ready():
+    """sd_notify READY=1. Without NOTIFY_SOCKET nobody is waiting to be told."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    _require(address[0] in "/@", "bad-notify-socket")
+    if address[0] == "@":
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(5)
+        sock.sendto(b"READY=1", address)
+
+
+def _receive_line(connection, limit, deadline):
+    """One newline-ended line within `limit` bytes, all of it before `deadline`."""
+    data = b""
+    while b"\n" not in data:
+        remaining = deadline - time.monotonic()
+        _require(remaining > 0, "timeout")
+        connection.settimeout(remaining)
+        try:
+            chunk = connection.recv(4096)
+        except socket.timeout:
+            raise Denied("timeout") from None
+        _require(chunk, "broker-unavailable")
+        data += chunk
+        _require(len(data) <= limit, "bad-ready-message")
+    _require(data.index(b"\n") == len(data) - 1, "bad-ready-message")
+    return data
+
+
+def _object(data):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    try:
+        value = json.loads(data, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise Denied("bad-ready-message") from None
+    _require(isinstance(value, dict), "bad-ready-message")
+    return value
+
+
+def _service(system, name, deadline):
+    """(MainPID, InvocationID) of an active unit, as systemd reports it."""
+    remaining = deadline - time.monotonic()
+    _require(remaining > 0, "timeout")
+    state, pid, invocation = system.service(name, remaining)
+    _require(state == "active" and pid > 1, "service-not-active")
+    _require(INVOCATION.match(invocation), "service-not-active")
+    return pid, invocation
+
+
+def check_ready(manifest, path, system, procs=None):
+    """Ask the running broker. It launches, writes and consumes nothing.
+
+    Returns the ready role names. Only an authenticated "initializing" answer is
+    asked again, with a new nonce, inside the one deadline. Anything else that is
+    not ready, and anything stale, unknown or late, is refused at once.
+    """
+    broker = _unprivileged(system)
+    _require(broker == manifest.broker_uid, "not-the-broker")
+    config = load(path, manifest, system)
+    procs = procs or Processes()
+    _trusted(
+        system,
+        os.path.dirname(config.role_socket),
+        stat.S_ISDIR,
+        "unsafe-socket",
+        owner=broker,
+    )
+    address = ready_path(config)
+    try:
+        info = system.lstat(address)
+    except OSError:
+        raise Denied("broker-unavailable") from None
+    _require(
+        stat.S_ISSOCK(info.st_mode)
+        and info.st_uid == broker
+        and stat.S_IMODE(info.st_mode) == 0o600,
+        "unsafe-socket",
+    )
+
+    deadline = time.monotonic() + system.ready_timeout
+    main, invocation = _service(system, BROKER_SERVICE, deadline)
+    before = None  # the listener, once the kernel has said it is MainPID
+
+    def unchanged():
+        now = procs.inspect(main)
+        _require(
+            _service(system, BROKER_SERVICE, deadline) == (main, invocation)
+            and now is not None
+            and now.start == before.start,
+            "broker-replaced",
+        )
+
+    while True:
+        nonce = secrets.token_hex(32)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(max(0.001, deadline - time.monotonic()))
+            try:
+                connection.connect(address)
+                pid, uid = system.peer(connection)
+                # The kernel's word for who listens, not the reply's.
+                _require(uid == broker and pid == main, "not-the-broker-service")
+                if before is None:
+                    before = procs.inspect(main)
+                    _require(
+                        before is not None and before.uid == broker, "broker-replaced"
+                    )
+                connection.sendall(json.dumps({"nonce": nonce}).encode() + b"\n")
+                reply = _object(
+                    _receive_line(connection, READY_REPLY_LIMIT, deadline)
+                )
+            except socket.timeout:
+                raise Denied("timeout") from None
+            except OSError:
+                raise Denied("broker-unavailable") from None
+
+        _require(reply.get("nonce") == nonce, "stale-reply")
+        if reply.get("ok") is True:
+            break
+        _require(reply.get("ok") is False, "bad-ready-message")
+        _require(set(reply) != {"ok", "nonce"}, "not-ready")
+        _require(
+            set(reply) == {"ok", "nonce", "invocation", "state"}
+            and reply["state"] == "initializing",
+            "bad-ready-message",
+        )
+        _require(reply["invocation"] == invocation, "stale-invocation")
+        unchanged()
+        _require(time.monotonic() + READY_RETRY < deadline, "initializing-timeout")
+        time.sleep(READY_RETRY)
+
+    _require(set(reply) == {"ok", "nonce", "invocation", "roles"}, "bad-ready-message")
+    _require(reply["invocation"] == invocation, "stale-invocation")
+    roles = reply["roles"]
+    _require(
+        isinstance(roles, dict) and set(roles) == set(manifest.roles), "role-inventory"
+    )
+    boot = procs.boot_id()
+    pids, threads = {pid}, set()
+    for name, role in roles.items():
+        _require(
+            isinstance(role, dict)
+            and set(role) == set(GENERATION) | {"thread"}
+            and type(role["pid"]) is int
+            and type(role["start"]) is int
+            and isinstance(role["thread"], str)
+            and role["thread"],
+            "bad-ready-message",
+        )
+        _require(
+            role["pid"] not in pids and role["thread"] not in threads, "duplicate-role"
+        )
+        pids.add(role["pid"])
+        threads.add(role["thread"])
+        current = procs.inspect(role["pid"])
+        _require(
+            role["boot"] == boot
+            and current is not None
+            and current.start == role["start"]
+            and current.uid == manifest.roles[name]["uid"],
+            "stale-role",
+        )
+        unit_main, _ = _service(system, ROLE_SERVICE.format(name), deadline)
+        _require(unit_main == role["pid"], "stale-role")
+
+    unchanged()
+    _require(time.monotonic() < deadline, "timeout")
+    return sorted(roles)
+
+
 def check_run(manifest, config, system):
     """Everything --run needs beyond check(). Returns the handoff key."""
     check(manifest, system)
@@ -385,8 +591,22 @@ class RunService(Service):
         super().__init__(broker)
         self.runner = runner
 
+    def held(self, operation):
+        """Why `operation` may not run now, or None. The launcher asks before it
+        writes a call down. The ready handshake is never held."""
+        if operation == "ready":
+            return None
+        if not self.runner.gate_open():
+            return "work-not-released"
+        if not self.runner.recovered:
+            return "not-recovered"
+        return None
+
     def handle(self, peer, request):
         operation = request.get("op") if isinstance(request, dict) else None
+        reason = self.held(operation)
+        if reason:
+            return {"ok": False, "reason": reason}
         if not isinstance(operation, str) or operation not in self.EXTRA:
             try:
                 request = self._typed(peer, request)
@@ -472,11 +692,18 @@ class Runner(Shadow):
         self.uids = {role["uid"]: name for name, role in manifest.roles.items()}
         self.offers = {}  # request id -> (grant, handoff), rebuilt every recovery
         self.listener = self.launcher = self.waker = None
+        self.ready_listener = None
+        self.started = False  # every role has been ready at once
+        self.proof = None  # role -> process, when work was last proven releasable
+        self.was_ready, self.lost = set(), set()  # either ends "initializing"
+        self.invocation = os.environ.get("INVOCATION_ID", "")  # set by systemd
         self.published = None  # what the reviewer's file holds, once written
         self.beats, self.beat_due, self.beat_every = 0, 0.0, BEAT_SECONDS
         self.raised = []  # workers with an open incident
         self.stalls = []  # open stalled-lead incidents, as the router holds them
         self.stall_after = config.stall_after
+        # The latest sweep's recovery succeeded, and no work has been held since.
+        self.recovered = False
 
     # Assembly
 
@@ -615,6 +842,15 @@ class Runner(Shadow):
     def _listen(self):
         """Holding the database lock, so a socket left here is no live broker's."""
         path = self.config.role_socket
+        self.listener = self._socket(path, 0o660)
+        _require(
+            os.lstat(path).st_gid == os.lstat(os.path.dirname(path)).st_gid,
+            "unsafe-socket",
+        )
+        self.ready_listener = self._socket(ready_path(self.config), 0o600)
+
+    @staticmethod
+    def _socket(path, mode):
         try:
             info = os.lstat(path)
         except FileNotFoundError:
@@ -625,18 +861,147 @@ class Runner(Shadow):
                 "unsafe-socket",
             )
             os.unlink(path)
-        self.listener = listen(path, 0o660)
-        self.listener.setblocking(False)
+        listener = listen(path, mode)
+        listener.setblocking(False)
+        return listener
+
+    # Readiness
+
+    def _bound_role(self, name):
+        """The role's current process and thread, if its channel and bindings agree."""
+        channel = self.launcher.channels.get(name)
+        process = self.host.identity.current(name)
+        if not (
+            channel
+            and process
+            and channel.process == process
+            and channel.thread
+            and channel.exclusive()  # unbroken, alive, no other thread
+            and self.waker.sessions.get(name) == (channel.thread, process)
+            and self.host.identity.registration(name) is not None
+        ):
+            return None
+        return {**process, "thread": channel.thread}
+
+    def _readiness(self):
+        """Every configured role, ready now on its current process and thread."""
+        roles = {}
+        for name in self.manifest.roles:
+            entry = self._bound_role(name)
+            if entry and self.host.broker.still_ready(name):
+                roles[name] = entry
+                self.was_ready.add(name)
         _require(
-            os.lstat(path).st_gid == os.lstat(os.path.dirname(path)).st_gid,
-            "unsafe-socket",
+            set(roles) == set(self.launcher.channels) == set(self.manifest.roles),
+            "not-ready",
         )
+        return roles
+
+    def _initializing(self):
+        """True only while a first start is still under way: each role has either
+        not connected yet, or is soundly bound and has not yet said ready."""
+        if self.started or self.lost:
+            return False
+        for name in self.manifest.roles:
+            if name not in self.launcher.channels:
+                if name in self.was_ready:
+                    return False
+            elif not self._bound_role(name):
+                return False
+            elif name in self.was_ready and not self.host.broker.still_ready(name):
+                return False
+        return True
+
+    def _released(self):
+        """Root's statement that this broker invocation, on this boot, may work.
+        Read every time, so withdrawing it closes the gate."""
+        path = os.path.join(self.system.release_dir, RELEASE)
+        _trusted(self.system, path, stat.S_ISREG, "work-not-released")
+        with open(path, "rb") as handle:
+            record = _object(handle.read(4096))
+        _require(
+            set(record) == {"version", "boot", "invocation"}
+            and type(record["version"]) is int
+            and record["version"] == 1
+            and INVOCATION.match(self.invocation)
+            and record["invocation"] == self.invocation
+            and record["boot"] == self.procs.boot_id(),
+            "work-not-released",
+        )
+
+    def gate_open(self):
+        """May production work be touched now? Closed unless known to be open.
+
+        It opens only with root's release and every role ready at once. A role
+        lost afterwards is an incident for supervision to handle. A replacement
+        closes it until every role is ready again.
+        """
+        try:
+            self._readiness()
+            ready = self.started = True
+        except Exception:  # not ready, or not known to be
+            ready = False
+        try:
+            self._released()
+        except Exception:  # missing, stale, wrong or unreadable
+            self.proof = None
+            self.recovered = False
+            return False
+        channels = self.launcher.channels
+        if ready:
+            self.proof = {name: dict(c.process) for name, c in channels.items()}
+        opened = self.proof is not None and all(
+            channel.process == self.proof[name] for name, channel in channels.items()
+        )
+        if not opened:
+            self.recovered = False
+        return opened
+
+    def working(self):
+        """The gate is open and recovery has succeeded since it last held work."""
+        return self.gate_open() and self.recovered
+
+    def _answer_ready(self):
+        """One request from the broker's own uid. Nothing is written down."""
+        try:
+            connection, _ = self.ready_listener.accept()
+        except OSError:
+            return
+        # A caller that gets no answer refuses, so a failure here is just closed.
+        with connection, contextlib.suppress(Exception):
+            deadline = time.monotonic() + 1
+            if self.system.peer(connection)[1] != self.manifest.broker_uid:
+                return
+            request = _object(
+                _receive_line(connection, READY_REQUEST_LIMIT, deadline)
+            )
+            nonce = request.get("nonce")
+            _require(
+                set(request) == {"nonce"}
+                and isinstance(nonce, str)
+                and NONCE.match(nonce),
+                "bad-ready-message",
+            )
+            try:
+                answer = {
+                    "ok": True,
+                    "nonce": nonce,
+                    "invocation": self.invocation,
+                    "roles": self._readiness(),
+                }
+            except Exception:  # its text is not repeated
+                answer = {"ok": False, "nonce": nonce}
+                if self._initializing():
+                    answer.update(invocation=self.invocation, state="initializing")
+            connection.settimeout(1)
+            connection.sendall(json.dumps(answer).encode() + b"\n")
 
     # Role channels
 
-    def serve(self, wait=0.0):
-        """Accept, drop what ended, and run queued tool calls."""
-        watched = [self.listener] + [
+    def serve(self, wait=0.0, entering=False):
+        """Accept, drop what ended, and run queued tool calls. `entering` a sweep,
+        before its recovery, only `ready` runs; the rest stay queued."""
+        watched = [self.listener, self.ready_listener] + [
             channel.sock
             for channel in self.launcher.channels.values()
             if not channel.broken
@@ -645,12 +1010,14 @@ class Runner(Shadow):
         if self.listener in readable:
             self._accept()
         self._reap()
-        self.launcher.poll()
-        if self.monotonic() >= self.beat_due:
+        self.launcher.poll((lambda tool: tool != "ready") if entering else None)
+        if self.monotonic() >= self.beat_due and self.working():
             # A failure leaves the sequence where it is, which the issuer
             # refuses; the sweep's review step reports it.
             with contextlib.suppress(Exception):
                 self._beat()
+        if self.ready_listener in readable:  # after poll, so the state is current
+            self._answer_ready()
 
     def _accept(self):
         try:
@@ -691,11 +1058,13 @@ class Runner(Shadow):
         identity = self.host.identity
         for role, channel in list(self.launcher.channels.items()):
             if self.procs.alive(channel.process) is False:
+                self.lost.add(role)
                 identity.unbind(role)
                 channel.close()
                 del self.launcher.channels[role]
                 self.emit({"event": "role-ended", "role": role})
             elif channel.broken and identity.binding(role) is not None:
+                self.lost.add(role)
                 identity.unbind(role)
                 self.emit({"event": "role-channel-broken", "role": role})
 
@@ -1055,8 +1424,14 @@ class Runner(Shadow):
         )
 
     def _recover(self):
+        self.recovered = False
         self.offers = {}
-        self.commitments.run_once()
+        try:
+            self.commitments.run_once()
+        except BaseException:
+            self.offers = {}  # what a failed read offered is not acted on
+            raise
+        self.recovered = True
 
     def _ask(self):
         """Turns owed: a stalled lead's coordinator, recording a root, verifying a
@@ -1119,8 +1494,17 @@ class Runner(Shadow):
 
     # One sweep
 
+    def _returns(self):
+        """The progress record is health; what is owed is work, so it waits."""
+        return super()._returns() if self.working() else []
+
     def tick(self):
-        self.serve()
+        # No work until this sweep's own recovery succeeds, and the last one's
+        # counts for nothing from here. Queued calls wait for the outcome; a release
+        # that arrives after the recovery step was skipped waits for the next sweep.
+        self.recovered = False
+        self.offers = {}
+        self.serve(entering=True)
         failed = []
         for name, step in (
             ("recovery", self._recover),
@@ -1133,7 +1517,10 @@ class Runner(Shadow):
             ("wake", self.launcher.recheck),
         ):
             try:
-                step()
+                if name not in GATED_STEPS or (
+                    self.gate_open() and (name == "recovery" or self.recovered)
+                ):
+                    step()
             except Exception as error:  # its text is not repeated
                 failed.append(f"{name}:{type(error).__name__}")
             self.serve()
@@ -1144,6 +1531,7 @@ class Runner(Shadow):
         channels = self.launcher.channels
         report.update(
             mode="run",
+            released=self.gate_open(),
             connected=sorted(r for r, c in channels.items() if not c.broken),
             awaiting_root=sorted(self.offers),
             awaiting_review=sorted(self.published or {}),
@@ -1162,6 +1550,11 @@ class Runner(Shadow):
             with contextlib.suppress(OSError):
                 os.unlink(self.config.role_socket)
             self.listener = None
+        if self.ready_listener is not None:
+            self.ready_listener.close()
+            with contextlib.suppress(OSError):
+                os.unlink(ready_path(self.config))
+            self.ready_listener = None
         if self.launcher is not None:
             self.launcher.close()
         super().close()
@@ -1175,6 +1568,7 @@ def serve(manifest, path, system, interval, stop, emit):
     runner = Runner(manifest, config, system, emit=emit)
     try:
         runner.open()
+        notify_ready()  # both sockets listen: role units ordered after us may start
         previous, due = None, time.monotonic()
         while not stop.is_set():
             if time.monotonic() >= due:

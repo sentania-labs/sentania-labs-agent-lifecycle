@@ -287,6 +287,8 @@ class RoutingBroker:
         # Agent name -> the authenticated identity that said ready. Memory only: a
         # restarted broker sends nothing to anyone until they say so again.
         self.__ready = {}
+        # Agent name -> the attempt that still held it when it said ready.
+        self.__deferred = {}
 
     # Host only
 
@@ -298,8 +300,32 @@ class RoutingBroker:
                 if name in self.__tokens and not self.still_ready(name):
                     with contextlib.suppress(Denied):
                         self.__routed("withdraw_idle", self.__tokens[name])
+        self.__admit_deferred()
         self.__router.tick(_Guard(self.__dispatch))
         self.__router.sweep()
+
+    def __reservation(self, name):
+        """The attempt whose claim or unfinished send holds `name`, or None."""
+        attempt = self.__router._agent(name)["reserved_by"]
+        if attempt is None:
+            return None
+        task = self.__router.show(self.__router._attempt(attempt)["task_id"])
+        if task["attempt_id"] == attempt and task["state"] in ("claimed", "sending"):
+            return attempt
+        return None
+
+    def __admit_deferred(self):
+        """Apply a ready that arrived while a claim held its agent, once the router
+        has moved the task on and left the reservation behind (an uncertain send).
+        A reservation the router itself released or replaced needs nothing."""
+        for name, attempt in list(self.__deferred.items()):
+            if not self.still_ready(name):
+                del self.__deferred[name]  # only a fresh ready counts
+            elif self.__router._agent(name)["reserved_by"] != attempt:
+                del self.__deferred[name]
+            elif self.__reservation(name) is None:
+                self.__router.set_status(self.__tokens[name], "idle")
+                del self.__deferred[name]
 
     def __dispatch(self, recipient, envelope):
         with self.__identity.guard(recipient):
@@ -408,16 +434,21 @@ class RoutingBroker:
     def ready(self, credential):
         """A bound worker can take an assignment; a bound lead, notifications."""
         name = self.__caller(credential)
-        if any(name == lead for lead, _ in self.__teams.values()):
-            self.__ready.pop(name, None)
-            self.__routed("lead_ready", self.__tokens[name])
-            self.__ready[name] = self.__identity.authenticate(credential)
-        elif any(name in workers for _, workers in self.__teams.values()):
-            self.__ready.pop(name, None)
-            self.__router.set_status(self.__tokens[name], "idle")
-            self.__ready[name] = self.__identity.authenticate(credential)
-        else:
+        lead = any(name == lead for lead, _ in self.__teams.values())
+        if not lead and not any(name in w for _, w in self.__teams.values()):
             raise Denied("unrelated")
+        self.__ready.pop(name, None)
+        self.__deferred.pop(name, None)
+        # Saying ready never takes an agent from work already claimed for it: the
+        # router's idle would drop the reservation and admit a second assignment.
+        held = self.__reservation(name)
+        if held is not None:
+            self.__deferred[name] = held
+        elif lead:
+            self.__routed("lead_ready", self.__tokens[name])
+        else:
+            self.__router.set_status(self.__tokens[name], "idle")
+        self.__ready[name] = self.__identity.authenticate(credential)
 
     def inbox(self, credential):
         """The lead's open incidents. Identifiers only; reading consumes nothing."""
