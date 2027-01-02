@@ -1,7 +1,8 @@
 """Run the mandatory ordinary suite and fail on any skip or missing required module.
 
 Only the explicitly opt-in private pickup proofs (AGENT_LIFECYCLE_PICKUP_PROOF=1,
-which need a private PID namespace and separate uids) are excluded. The paired
+which need a private PID namespace and separate uids) and the bridge proof
+(BRIDGE_DIR, a tree this repository does not pin) are excluded. The paired
 routing snapshot must be checked out, ROUTING_DIR must name it, and PYTHONPATH
 must expose both the repository and the snapshot.
 """
@@ -15,15 +16,20 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 PRIVATE_PROOF_MODULES = frozenset(
     {
+        "tests.test_broker_feed",
         "tests.test_isolated_pickup",
         "tests.test_native_pickup",
+        "tests.test_run_bridge",
         "tests.test_three_uid",
     }
 )
 REQUIRED_MODULES = (
+    "tests.test_evidence",
+    "tests.test_issuer",
     "tests.test_paired_snapshot",
     "tests.test_paired_imports",
     "tests.test_routing_broker",
+    "tests.test_run",
     "tests.test_service",
 )
 

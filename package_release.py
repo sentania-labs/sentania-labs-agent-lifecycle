@@ -16,9 +16,9 @@ from pathlib import Path
 COMPONENT = "agent-lifecycle"
 PACKAGE = "agent_lifecycle"
 SOURCES = tuple(f"{PACKAGE}/{name}.py" for name in (
-    "__init__", "__main__", "adapters", "cli", "config", "herdr", "launcher", "manager",
-    "observer", "process", "routing_broker", "service", "state", "supervision", "tools",
-    "wake"))
+    "__init__", "__main__", "adapters", "bridge_link", "cli", "config", "evidence", "herdr",
+    "issuer", "launcher", "manager", "observer", "process", "role", "routing_broker", "run",
+    "runtime", "service", "state", "supervision", "tools", "wake"))
 LOCK_SOURCE = "requirements-release.lock"
 REQUIREMENT = "PyYAML==6.0.3"
 WHEEL_NAME = ("pyyaml-6.0.3-cp314-cp314-"

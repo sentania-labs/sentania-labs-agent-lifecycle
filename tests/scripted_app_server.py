@@ -3,7 +3,7 @@
 usage: scripted_app_server.py MODE LOG [BROKER_SOCKET | CALLS]
 MODE: done (turns finish), prompt (an approval is left held), partial (a finished
 turn, then the first 58 bytes of an approval; SIGUSR2 sends the rest), die (exits
-on turn/start), tools (the first turn asks for each tool call in CALLS, a JSON
+on turn/start), early-prompt (an approval right after thread/start), tools (the first turn asks for each tool call in CALLS, a JSON
 list of params overrides, and finishes once all are answered), stranger (as
 tools, but a forked child writes the calls). Every line received is appended to
 LOG. On SIGUSR1 it sends `ready` to the broker socket as itself and logs the
@@ -67,6 +67,14 @@ while True:
         say({"id": number, "result": {"userAgent": "agent_lifecycle/0.180.0 (x)"}})
     elif method == "thread/start":
         say({"id": number, "result": {"thread": {"id": thread}}})
+        if mode == "early-prompt":  # an approval nobody asked a turn for
+            say(
+                {
+                    "id": "approval-1",
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": thread},
+                }
+            )
     elif method == "turn/start":
         if mode == "die":
             os._exit(1)

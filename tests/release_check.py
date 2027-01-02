@@ -15,9 +15,9 @@ from pathlib import Path
 
 COMPONENT = "agent-lifecycle"
 SOURCES = {f"agent_lifecycle/{name}.py" for name in (
-    "__init__", "__main__", "adapters", "cli", "config", "herdr", "launcher", "manager",
-    "observer", "process", "routing_broker", "service", "state", "supervision", "tools",
-    "wake")}
+    "__init__", "__main__", "adapters", "bridge_link", "cli", "config", "evidence", "herdr",
+    "issuer", "launcher", "manager", "observer", "process", "role", "routing_broker", "run",
+    "runtime", "service", "state", "supervision", "tools", "wake")}
 WHEEL = ("wheels/pyyaml-6.0.3-cp314-cp314-"
          "manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl")
 # Archive path -> path in the source commit.
