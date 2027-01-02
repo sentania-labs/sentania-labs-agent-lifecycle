@@ -3,7 +3,8 @@ Description=Agent broker, explicit run mode
 # Install instead of the shadow unit, never beside it: they share one database.
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 User=agent-broker
 Group=agent-broker
 # The promoted private tree: this package, routing and the bridge's two

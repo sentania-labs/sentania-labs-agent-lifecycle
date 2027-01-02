@@ -5,8 +5,8 @@ It reads each turn's text and makes the tool calls a well behaved agent would.
 MODE: ok; prompt (an approval is left held and nothing else happens); ignore-root
 (the turn asking for a root ends without a call); no-ack (a worker ignores its
 wake); stuck (a worker is woken, then holds an approval); echo (a woken worker
-passes the owner's words to every tool that takes a string). Every line received
-and every tool answer is appended to LOG. Standard library only.
+passes the owner's words to every tool that takes a string); early (inbox right
+after ready). Every line received and every tool answer is appended to LOG. Standard library only.
 """
 
 import json
@@ -36,6 +36,8 @@ def script(text):
     number = number and int(number.group(1))
     if text.startswith("Call the ready tool"):
         yield "ready", {}
+        if mode == "early":  # asks for work in the same turn, released or not
+            yield "inbox", {}
     elif "record_root" in text and mode != "ignore-root":
         request = re.search(r"request_id ([A-Za-z0-9._-]+?),", text).group(1)
         task = (yield "record_root", {"request_id": request})["result"]

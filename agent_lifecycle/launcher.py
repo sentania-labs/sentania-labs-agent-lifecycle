@@ -604,9 +604,10 @@ class Launcher:
             channel.drain()
             return dict(channel.prompts)
 
-    def poll(self):
+    def poll(self, later=None):
         """Read what the servers sent, then run their tool calls. Same thread as
-        the broker: its databases belong to it."""
+        the broker: its databases belong to it. A call whose tool `later` names
+        stays queued, and so do those behind it."""
         for role in list(self.channels):
             with self.host.identity.guard(role):
                 channel = self.channels[role]
@@ -618,6 +619,8 @@ class Launcher:
                         break
                     # Stays queued until answered, so a resolution can remove it.
                     number, params = channel.calls[0]
+                    if later and later(params["tool"]):
+                        break
                     answer = self._run(role, channel, number, params)
                     channel.drain()
                     channel.finish_line()
@@ -665,6 +668,11 @@ class Launcher:
             return refused("bad-call")
         if not isinstance(args, dict):
             return refused("bad-request")
+        # A service may be holding work back: then the call is denied unrecorded.
+        held = getattr(self.service, "held", None)
+        why = held and held(tool)
+        if why:
+            return refused(why)
         incident = attempt = None
         if tool == "pickup":
             incident, attempt = args.get("incident_id"), args.get("attempt_id")

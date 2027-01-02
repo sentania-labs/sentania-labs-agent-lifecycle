@@ -69,8 +69,9 @@ class CoordinatorTest(StallFixture):
     def test_a_lost_lead_reaches_the_coordinator_once_across_restart(self):
         runner = self.start()
         lead = self.role("lead", mode="ignore-root")
+        self.role("slacker")
         self.role("coord")
-        self.ready(runner, "lead", "coord")
+        self.ready(runner, "lead", "slacker", "coord")
         self.unauthorized(runner)
         self.assertEqual(self.settle(runner)["stalled"], [])
         lead.kill()
@@ -84,17 +85,27 @@ class CoordinatorTest(StallFixture):
         again = self.start()
         self.role("coord")
         self.ready(again, "coord")
-        self.assertEqual(self.settle(again)["stalled"], ["stall-1"])
+        # Not every role is ready yet: the saved stall is neither watched nor moved.
+        self.assertEqual(self.settle(again)["stalled"], [])
         (stall,) = self.stalls(again)
         self.assertEqual((stall["condition"], stall["picked_by"]), ("gone", "coord"))
+        self.assertEqual(again.host.router.show(1)["authorization"], "pending")
+        self.assertEqual(again.host.router.show(1)["attempts"], [])
+        self.role("lead", mode="ignore-root")
+        self.role("slacker")
+        self.ready(again, "lead", "slacker", "coord")
+        self.assertEqual(self.settle(again)["stalled"], ["stall-1"])
+        (stall,) = self.stalls(again)
+        self.assertEqual(stall["picked_by"], "coord")
         self.assertEqual(again.host.router.show(1)["authorization"], "pending")
         self.assertEqual(again.host.router.show(1)["attempts"], [])
 
     def test_a_lead_holding_a_prompt_is_raised(self):
         runner = self.start()
         self.role("lead", mode="ignore-root")
+        self.role("slacker")
         self.role("coord")
-        self.ready(runner, "lead", "coord")
+        self.ready(runner, "lead", "slacker", "coord")
         self.unauthorized(runner)
         # SYNTHETIC: the held approval itself is covered by test_run.
         runner.launcher.channels["lead"].prompts["approval-9"] = "item/synthetic"
@@ -107,10 +118,40 @@ class CoordinatorTest(StallFixture):
         with open(os.path.join(self.feed, "monitor.json"), encoding="utf-8") as handle:
             return json.load(handle)["missed_pickups"]
 
+    def test_a_lead_missing_at_startup_leaves_the_queue_untouched(self):
+        runner = self.start()
+        self.role("slacker")
+        self.role("coord")
+        self.ready(runner, "slacker", "coord")
+        self.system.broker_class.run_once = lambda: self.fail("the queue was read")
+        self.request()
+        runner.stall_after = 0
+        report = self.settle(runner, 20)
+        self.assertNotIn("failed", report)
+        self.assertFalse(report["released"])
+        self.assertEqual(report["connected"], ["coord", "slacker"])
+        self.assertEqual((report["stalled"], report["awaiting_root"]), ([], []))
+        self.assertEqual(self.stalls(runner), [])
+        self.assertFalse(os.path.exists(os.path.join(self.feed, "monitor.json")))
+        self.assertEqual(runner.host.router.list_tasks(), [])
+        self.assertEqual(len(self.turns("coord")), 1)  # only the ready request
+
     def test_a_request_for_a_missing_lead_is_raised_without_work(self):
         runner = self.start()
+        lead = self.role("lead")
+        self.role("slacker")
         self.role("coord")
-        self.ready(runner, "coord")
+        self.ready(runner, "lead", "slacker", "coord")
+        self.assertTrue(runner.gate_open())
+        lead.kill()
+        lead.wait()
+        # SYNTHETIC: a lead that is merely absent, not proven gone, so that the
+        # grace period applies as it does to one the broker cannot account for.
+        state = runner._lead_state
+        runner._lead_state = lambda name, records: (
+            ("", "absent") if name == "lead" else state(name, records)
+        )
+        self.settle(runner)
         self.request()
         self.assertEqual(self.settle(runner)["stalled"], [])
         runner.stall_after = 0  # rather than wait out the real grace period

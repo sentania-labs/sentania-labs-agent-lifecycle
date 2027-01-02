@@ -13,10 +13,12 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_lifecycle import role as role_module
 from agent_lifecycle import run, runtime
@@ -40,6 +42,7 @@ ROLE = str(Path(role_module.__file__).resolve())
 KEY = "k" * 40
 REVIEWER = UID + 3
 ASKED = "Please rotate the quarterly widget."
+INVOKED = "a" * 32
 
 
 def sha(text):
@@ -144,11 +147,25 @@ class RunSystem(FakeSystem):
     def __init__(self, root, group):
         super().__init__(root, group)
         self.served = {}  # pid -> (uid, cgroup, parent)
+        self.units = {}  # unit name -> what systemd is made to say instead
         self.broker_class = Commitments()
 
     def peer(self, connection):
-        pid, _ = super().peer(connection)
-        return pid, self.served[pid][0]
+        pid, uid = super().peer(connection)
+        return pid, self.served[pid][0] if pid in self.served else uid
+
+    def service(self, name, timeout):
+        """SYNTHETIC systemd: this process is the broker, the newest child a role."""
+        if name in self.units:
+            return self.units[name]
+        if name == run.BROKER_SERVICE:
+            return "active", os.getpid(), INVOKED
+        pids = [
+            pid
+            for pid, (_, unit, _parent) in self.served.items()
+            if unit.endswith("/" + name)
+        ]
+        return ("active", pids[-1], INVOKED) if pids else ("inactive", 0, "")
 
     def unit(self, pid):
         return self.served[pid][1:]
@@ -170,7 +187,10 @@ class RunFixture(Fixture):
         self.system.evidence_dir = self.mkdir("evidence", 0o755)
         root_owned.add(self.system.evidence_dir)
         sources(self)
-        self.data["roles"] = {"lead": {"uid": UID}, "slacker": {"uid": UID + 1}}
+        self.system.release_dir = self.mkdir("release", 0o755)
+        root_owned.add(self.system.release_dir)
+        self.authorize_work()  # SYNTHETIC: the deployment's trusted service
+        self.data["roles"] ={"lead": {"uid": UID}, "slacker": {"uid": UID + 1}}
         sockets = self.mkdir("sockets", 0o750)
         os.chown(sockets, -1, self.gid)
         os.chmod(sockets, 0o2750)
@@ -202,6 +222,20 @@ class RunFixture(Fixture):
         self.children, self.events = [], []
         self.addCleanup(self.reap)
 
+    def authorize_work(self, **changes):
+        record = {
+            "version": 1,
+            "boot": Processes().boot_id(),
+            "invocation": INVOKED,
+            **changes,
+        }
+        path = self.write("release/release.json", json.dumps(record), 0o644)
+        self.system.root_owned.add(path)
+        return path
+
+    def withdraw_work(self):
+        os.unlink(os.path.join(self.system.release_dir, "release.json"))
+
     def reap(self):
         for child in self.children:
             child.kill()
@@ -231,6 +265,7 @@ class RunFixture(Fixture):
             raise
         self.addCleanup(runner.close)
         runner.beat_every = 0.05
+        runner.invocation = INVOKED
         self.runner = runner
         return runner
 
@@ -426,16 +461,37 @@ class RunTest(RunFixture):
     def test_an_unanswered_root_request_is_asked_once(self):
         runner = self.start()
         self.role("lead", mode="ignore-root")
-        self.ready(runner, "lead")
+        self.role("slacker")
+        self.ready(runner, "lead", "slacker")
         self.request()
         report = self.settle(runner, 20)
         self.assertEqual(sum("record_root" in t for t in self.turns("lead")), 1)
         self.assertEqual(report["awaiting_root"], ["Ev1"])
         self.assertEqual(runner.host.router.list_tasks(), [])
 
+    def test_no_work_starts_until_every_role_is_ready(self):
+        runner = self.start()
+        lead = self.role("lead")
+        self.ready(runner, "lead")
+        self.request()
+        report = self.settle(runner, 20)
+        self.assertFalse(report["released"])
+        self.assertNotIn("failed", report)
+        self.assertEqual(report["awaiting_root"], [])
+        self.assertEqual(runner.host.router.list_tasks(), [])
+        self.assertEqual(len(self.turns("lead")), 1)  # only the ready request
+        answer = runner.launcher.service.handle(
+            Peer(lead.pid, UID), {"op": "record_root", "args": {"request_id": "Ev1"}}
+        )
+        self.assertEqual(answer, {"ok": False, "reason": "work-not-released"})
+        self.role("slacker")
+        self.finish(runner)
+        self.assertTrue(self.settle(runner)["released"])
+
     def test_only_a_ready_receiving_lead_records_a_root(self):
         runner = self.start()
         self.both(runner)
+        self.settle(runner)  # a sweep that recovered
         runner.offers = {
             "Ev1": (
                 "g-Ev1",
@@ -500,6 +556,427 @@ class RunTest(RunFixture):
         self.start()  # and forward again, on the same state
 
 
+class ReleaseTest(RunFixture):
+    def held(self, runner):
+        """Settle, and show that nothing of the production queue was touched."""
+        self.system.broker_class.run_once = lambda: self.fail("the queue was read")
+        runner.host.broker.pump = lambda: self.fail("dispatched")
+        report = self.settle(runner, 10)
+        del self.system.broker_class.run_once, runner.host.broker.pump
+        self.assertNotIn("failed", report)
+        self.assertFalse(report["released"])
+        self.assertEqual(runner.host.router.list_tasks(), [])
+
+    def test_ready_roles_do_no_work_without_a_release(self):
+        self.withdraw_work()
+        runner = self.start()
+        lead, _ = self.both(runner)
+        self.request()
+        self.held(runner)
+        self.assertEqual(len(self.turns("lead")), 1)
+        peer = Peer(lead.pid, UID)
+        for op, args in (("record_root", {"request_id": "Ev1"}), ("inbox", {})):
+            answer = runner.launcher.service.handle(peer, {"op": op, "args": args})
+            self.assertEqual(answer, {"ok": False, "reason": "work-not-released"})
+        self.authorize_work()
+        self.finish(runner)
+
+    def test_a_wrong_or_untrusted_release_is_no_release(self):
+        runner = self.start()
+        self.both(runner)
+        for changes in (
+            {"boot": "another-boot"},
+            {"invocation": "b" * 32},
+            {"version": True},
+            {"version": 2},
+            {"extra": 1},
+        ):
+            with self.subTest(changes=changes):
+                self.authorize_work(**changes)
+                self.assertFalse(runner.gate_open())
+        path = self.authorize_work()
+        os.chmod(path, 0o664)
+        self.assertFalse(runner.gate_open())
+        os.chmod(path, 0o644)
+        self.system.root_owned.remove(path)  # as a role or the broker would own it
+        self.assertFalse(runner.gate_open())
+        self.system.root_owned.add(path)
+        self.assertTrue(runner.gate_open())
+        self.withdraw_work()
+        self.assertFalse(runner.gate_open())
+
+    def test_a_restarted_broker_needs_a_fresh_release(self):
+        runner = self.start()
+        children = self.both(runner)
+        self.assertTrue(runner.gate_open())
+        runner.close()
+        for child in children:
+            child.wait(10)
+        again = self.start()
+        again.invocation = "b" * 32  # what systemd gives the next start
+        self.both(again)
+        self.request()
+        self.held(again)
+        self.authorize_work(invocation="b" * 32)
+        self.finish(again)
+
+    def test_a_release_does_not_cover_a_lost_role(self):
+        self.withdraw_work()
+        runner = self.start()
+        _, worker = self.both(runner)
+        worker.kill()
+        worker.wait()
+        self.settle(runner)
+        self.authorize_work()
+        self.request()
+        self.held(runner)
+        self.role("slacker")
+        self.finish(runner)
+
+    def test_a_replacement_closes_the_gate_until_it_is_ready(self):
+        runner = self.start()
+        _, worker = self.both(runner)
+        self.assertTrue(runner.gate_open())
+        worker.kill()
+        worker.wait()
+        self.settle(runner)
+        self.assertTrue(runner.gate_open())  # a loss is supervision's to handle
+        self.role("slacker", mode="prompt")  # connects, and never says ready
+        self.drive(
+            runner, lambda: "slacker" in runner.launcher.channels, "never connected"
+        )
+        self.request()
+        self.held(runner)
+
+    def parked(self, runner):
+        """An authorized assignment to a ready, idle worker, not yet claimed."""
+        runner.host.broker.pump = lambda: None  # held back until the case is set
+        self.role("lead")
+        self.role("slacker", mode="no-ack")
+        self.ready(runner, "lead", "slacker")
+        self.request()
+        self.drive(
+            runner,
+            lambda: runner.host.router.list_tasks()
+            and runner.host.router.show(1)["assignee"] == "slacker",
+            "never assigned",
+        )
+        self.settle(runner)
+        del runner.host.broker.pump
+        self.assertEqual(runner.host.router.show(1)["state"], "parked")
+        self.assertEqual(runner.host.router.show(1)["attempts"], [])
+
+    def slacker(self, runner):
+        return tuple(
+            runner.host.router._one(
+                "SELECT status, reserved_by FROM agents WHERE name='slacker'"
+            )
+        )
+
+    def restarted_unreleased(self, runner):
+        runner.close()
+        for child in self.children:
+            child.wait(10)
+        self.withdraw_work()
+        again = self.start()
+        self.role("lead")
+        self.role("slacker", mode="no-ack")
+        self.ready(again, "lead", "slacker")
+        self.settle(again)
+        return again
+
+    def test_a_fresh_ready_keeps_work_claimed_before_a_restart(self):
+        runner = self.start()
+        self.parked(runner)
+        self.assertIsNotNone(runner.host.router.claim(1))
+        attempt = runner.host.router.show(1)["attempt_id"]
+        self.assertEqual(self.slacker(runner), ("busy", attempt))
+
+        again = self.restarted_unreleased(runner)
+        self.assertEqual(again.host.router.show(1)["state"], "claimed")
+        self.assertEqual(self.slacker(again), ("busy", attempt))
+
+        self.authorize_work()
+        router = again.host.router
+        router.clock = lambda: time.time() + 31  # past the abandoned claim's lease
+        self.drive(
+            again, lambda: router.show(1)["state"] == "delivered", "never recovered"
+        )
+        self.assertEqual(
+            [a["outcome"] for a in router.show(1)["attempts"]],
+            ["not_delivered", "delivered"],
+        )
+
+    def test_a_send_cut_off_by_a_restart_does_not_strand_its_worker(self):
+        class Crash(BaseException):
+            pass
+
+        class Transport:
+            def send(self, recipient, envelope):
+                raise Crash
+
+        runner = self.start()
+        self.parked(runner)
+        token = runner.host.router.claim(1)
+        with self.assertRaises(Crash):
+            runner.host.router.send(1, token, Transport())
+        attempt = runner.host.router.show(1)["attempt_id"]
+
+        again = self.restarted_unreleased(runner)
+        self.assertEqual(again.host.router.show(1)["state"], "sending")
+        self.assertEqual(self.slacker(again), ("busy", attempt))
+
+        self.authorize_work()
+        router = again.host.router
+        router.clock = lambda: time.time() + 31
+        self.settle(again)
+        self.assertEqual(router.show(1)["state"], "uncertain")
+        self.assertEqual(self.slacker(again), ("idle", None))
+        self.assertEqual(len(router.show(1)["attempts"]), 1)  # never resent
+
+    def test_failed_recovery_dispatches_nothing_until_it_succeeds(self):
+        runner = self.start()
+        self.parked(runner)
+
+        def failing():
+            raise RuntimeError("injected")
+
+        self.system.broker_class.run_once = failing
+        for _ in range(5):
+            report = runner.tick()
+            runner.serve(0.05)
+            self.assertEqual(report["failed"], ["recovery:RuntimeError"])
+            self.assertEqual(runner.host.router.show(1)["state"], "parked")
+            self.assertEqual(runner.host.router.show(1)["attempts"], [])
+        del self.system.broker_class.run_once
+        self.assertNotIn("failed", runner.tick())
+        self.assertEqual(runner.host.router.show(1)["state"], "delivered")
+        self.assertEqual(len(runner.host.router.show(1)["attempts"]), 1)
+
+    def calls(self):
+        db = sqlite3.connect(os.path.join(self.state, "calls.db"))
+        try:
+            return (
+                db.execute("SELECT role, tool, status FROM calls ORDER BY role").fetchall(),
+                db.execute("SELECT role, key FROM asks").fetchall(),
+            )
+        finally:
+            db.close()
+
+    def test_an_offer_from_a_failed_recovery_moves_nothing(self):
+        runner = self.start()
+        self.role("lead")
+        self.role("slacker", mode="no-ack")
+        self.ready(runner, "lead", "slacker")
+        self.settle(runner)
+        broker = self.system.broker_class
+        original, offered = broker.run_once, []
+
+        def offering_then_failing():
+            original()
+            offered.append(list(runner.offers))
+            raise RuntimeError("injected")
+
+        self.request()
+        broker.run_once = offering_then_failing
+        runner.tick()  # its first serve() still belongs to the sweep before
+        monitor = Path(self.feed, run.MONITOR)
+        monitor.unlink()
+        beats, before = runner.beats, self.calls()
+        for _ in range(5):
+            runner.beat_due = 0
+            report = runner.tick()
+            runner.serve(0.05)
+            self.assertEqual(report["failed"], ["recovery:RuntimeError"])
+        self.assertEqual(offered[-1], ["Ev1"])
+        self.assertEqual((runner.offers, report["awaiting_root"]), ({}, []))
+        self.assertEqual((runner.beats, monitor.exists()), (beats, False))
+        self.assertEqual(runner.host.router.list_tasks(), [])
+        self.assertEqual(len(self.turns("lead")), 1)  # only the ready request
+        pid = runner.launcher.channels["lead"].process["pid"]
+        for op, args in (("record_root", {"request_id": "Ev1"}), ("inbox", {})):
+            answer = runner.launcher.service.handle(
+                Peer(pid, UID), {"op": op, "args": args}
+            )
+            self.assertEqual(answer, {"ok": False, "reason": "not-recovered"})
+        self.assertEqual(self.calls(), before)
+
+        broker.run_once = original
+        self.drive(
+            runner,
+            lambda: runner.host.router.list_tasks()
+            and runner.host.router.show(1)["state"] == "delivered",
+            "never delivered",
+        )
+        self.settle(runner)
+        self.assertEqual(len(runner.host.router.list_tasks()), 1)
+        self.assertEqual(len(runner.host.router.show(1)["attempts"]), 1)
+        self.assertEqual(sum("record_root" in t for t in self.turns("lead")), 1)
+
+    def test_a_queued_call_is_refused_unrecorded_while_recovery_fails(self):
+        def failing():
+            raise RuntimeError("injected")
+
+        self.system.broker_class.run_once = failing
+        runner = self.start()
+        self.role("slacker")
+        self.ready(runner, "slacker")
+        self.role("lead", mode="early")
+        self.ready(runner, "lead", "slacker")  # the handshake is never held
+        self.drive(runner, lambda: len(self.log("lead", "answer")) == 2, "no inbox")
+        self.assertEqual(
+            self.log("lead", "answer")[1], {"ok": False, "reason": "not-recovered"}
+        )
+        self.assertEqual(
+            self.calls(),
+            ([("lead", "ready", "done"), ("slacker", "ready", "done")], []),
+        )
+
+    def queue_inbox(self, runner, key):
+        """A lead's inbox call received and not yet run. Returns its answers so far."""
+        answers = len(self.log("lead", "answer"))
+        self.assertEqual(
+            runner.launcher.ask("lead", key, "A stalled lead: synthetic probe."), "sent"
+        )
+        channel = runner.launcher.channels["lead"]
+        end = time.monotonic() + 10
+        while not channel.calls and time.monotonic() < end:
+            channel.drain()  # queues it, and runs nothing
+            time.sleep(0.01)
+        self.assertEqual([call[1]["tool"] for call in channel.calls], ["inbox"])
+        return answers
+
+    def test_a_call_queued_at_sweep_entry_waits_for_that_sweeps_recovery(self):
+        runner = self.start()
+        self.both(runner)
+        self.settle(runner)
+        self.assertTrue(runner.recovered)  # the sweep before succeeded
+        broker = self.system.broker_class
+        original, handle = broker.run_once, runner.launcher.service.handle
+        order, failing = [], [True]
+
+        def recovery():
+            order.append("recovery")
+            original()
+            if failing:
+                raise RuntimeError("injected")
+
+        def handled(peer, request):
+            order.append(request["op"])
+            return handle(peer, request)
+
+        broker.run_once, runner.launcher.service.handle = recovery, handled
+
+        answers = self.queue_inbox(runner, "probe-1")
+        self.assertEqual(runner.tick()["failed"], ["recovery:RuntimeError"])
+        self.drive(
+            runner, lambda: len(self.log("lead", "answer")) > answers, "no answer"
+        )
+        self.assertEqual(
+            self.log("lead", "answer")[-1], {"ok": False, "reason": "not-recovered"}
+        )
+        self.assertNotIn("inbox", order)
+        self.assertNotIn("inbox", [tool for _, tool, _ in self.calls()[0]])
+
+        failing.clear()
+        self.settle(runner)
+        answers = self.queue_inbox(runner, "probe-2")
+        order.clear()
+        self.assertNotIn("failed", runner.tick())
+        self.assertEqual(order, ["recovery", "inbox"])
+        self.drive(
+            runner, lambda: len(self.log("lead", "answer")) > answers, "no answer"
+        )
+        self.assertTrue(self.log("lead", "answer")[-1]["ok"])
+        self.assertIn(("lead", "inbox", "done"), self.calls()[0])
+
+    def test_a_release_withdrawn_mid_sweep_stops_the_rest_of_it(self):
+        runner = self.start()
+        self.parked(runner)
+        announce = runner._announce
+
+        def withdrawing():
+            self.withdraw_work()  # after this sweep's recovery succeeded
+            announce()
+
+        def untouched():
+            self.fail("work after the release was withdrawn")
+
+        runner._announce = withdrawing
+        runner._incidents = runner._watch_leads = runner._beat = untouched
+        runner._ask = untouched
+        report = runner.tick()
+        self.assertNotIn("failed", report)
+        self.assertFalse(report["released"])
+        self.assertEqual(report["awaiting_root"], [])
+        self.assertEqual(runner.host.router.show(1)["attempts"], [])
+        del runner._incidents, runner._watch_leads, runner._beat, runner._ask
+        runner._announce = announce
+        self.authorize_work()
+        runner.tick()
+        self.assertEqual(runner.host.router.show(1)["state"], "delivered")
+        self.assertEqual(len(runner.host.router.show(1)["attempts"]), 1)
+
+    def test_a_release_granted_mid_sweep_waits_for_the_next_recovery(self):
+        runner = self.start()
+        self.parked(runner)
+        self.withdraw_work()
+        recovered, run_once = [], self.system.broker_class.run_once
+
+        def counted():
+            recovered.append(1)
+            run_once()
+
+        announce = runner._announce
+
+        def granting():
+            self.authorize_work()  # after this sweep's recovery was skipped
+            announce()
+
+        self.system.broker_class.run_once = counted
+        runner._announce = granting
+        report = runner.tick()
+        self.assertTrue(report["released"])
+        self.assertEqual(recovered, [])
+        self.assertEqual(runner.host.router.show(1)["attempts"], [])
+        runner._announce = announce
+        runner.tick()
+        self.assertEqual(recovered, [1])
+        self.assertEqual(runner.host.router.show(1)["state"], "delivered")
+
+    def test_a_tool_asked_before_release_is_denied_and_not_recorded(self):
+        self.withdraw_work()
+        runner = self.start()
+        self.role("lead", mode="early")
+        self.role("slacker")
+        self.ready(runner, "lead", "slacker")
+        self.drive(runner, lambda: len(self.log("lead", "answer")) == 2, "no inbox")
+        self.assertEqual(
+            self.log("lead", "answer")[1], {"ok": False, "reason": "work-not-released"}
+        )
+        db = sqlite3.connect(os.path.join(self.state, "calls.db"))
+        try:
+            calls = db.execute("SELECT role, tool, status FROM calls ORDER BY role")
+            self.assertEqual(
+                calls.fetchall(),
+                [("lead", "ready", "done"), ("slacker", "ready", "done")],
+            )
+        finally:
+            db.close()
+        for name in ("lead", "slacker"):
+            self.assertTrue(runner.host.broker.still_ready(name))
+        self.authorize_work()
+        self.finish(runner)
+
+    def test_the_readiness_check_releases_nothing(self):
+        self.withdraw_work()
+        runner = self.start()
+        self.both(runner)
+        runner._readiness()
+        self.assertFalse(runner.gate_open())
+        self.assertEqual(os.listdir(self.system.release_dir), [])
+
+
 class ReviewTest(RunFixture):
     def claimed(self):
         """A worker that has asked for review, which nobody has given."""
@@ -559,9 +1036,98 @@ class ReviewTest(RunFixture):
         self.assertEqual(progress(), stuck)
         runner.close()
         self.assertEqual(progress(), stuck)
+        for child in self.children:
+            child.wait(10)
+        self.withdraw_work()
+        publication = Path(self.reviews).read_bytes()
+
+        def untouched(broker):
+            self.settle(broker)
+            self.assertEqual(progress(), stuck)
+            self.assertEqual(Path(self.reviews).read_bytes(), publication)
+
         again = self.start()
+        untouched(again)  # restarted, with no roles
+        self.both(again)
+        untouched(again)  # every role ready, and no release
+        self.authorize_work()
         self.settle(again)
-        self.assertNotEqual(progress()["instance"], first["instance"])
+        fresh = progress()
+        self.assertNotEqual(fresh["instance"], first["instance"])
+        self.settle(again)
+        latest = progress()
+        self.assertEqual(latest["instance"], fresh["instance"])
+        self.assertGreater(latest["sequence"], fresh["sequence"])
+        self.assertEqual(latest["reviews_sha256"], published())
+
+    def dump(self):
+        db = sqlite3.connect(os.path.join(self.state, "tasks.db"))
+        try:
+            names = db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            return {
+                table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                for (table,) in names.fetchall()
+            }
+        finally:
+            db.close()
+
+    def test_unreleased_ticks_leave_acked_work_untouched(self):
+        self.unreleased_leaves(self.claimed(), "acked")
+
+    def test_unreleased_ticks_leave_unacknowledged_work_untouched(self):
+        runner = self.start()
+        self.role("lead")
+        self.role("slacker", mode="no-ack")
+        self.ready(runner, "lead", "slacker")
+        self.request()
+        self.drive(
+            runner,
+            lambda: runner.host.router.list_tasks()
+            and runner.host.router.show(1)["state"] == "delivered",
+            "never delivered",
+        )
+        self.settle(runner)
+        self.unreleased_leaves(runner, "delivered")
+
+    def unreleased_leaves(self, runner, state):
+        """Restart over orphaned work in `state`: nothing moves until released."""
+        self.assertEqual(runner.host.router.show(1)["state"], state)
+        runner.close()
+        for child in self.children:
+            child.wait(10)
+        self.withdraw_work()
+        monitor = Path(self.manifest().export_dir, run.MONITOR)
+        seen = monitor.read_bytes()
+        before = self.dump()
+
+        again = self.start()
+        again.stall_after = 0  # any watching at all would raise at once
+        report = again.tick()  # the first sweep, before any role connects
+        self.assertNotIn("failed", report)
+        self.assertEqual(self.dump(), before)
+
+        self.both(again)
+        report = self.settle(again, 20)
+        self.assertNotIn("failed", report)
+        self.assertFalse(report["released"])
+        self.assertEqual((report["returns"], report["incidents"]), ([], []))
+        after = self.dump()
+        # A role's own status is identity metadata; its generation must not move.
+        identities = [row[:3] for row in after.pop("agents")]
+        self.assertEqual(identities, [row[:3] for row in before.pop("agents")])
+        self.assertEqual(after, before)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "incidents.json")))
+        self.assertEqual(monitor.read_bytes(), seen)
+
+        self.authorize_work()
+        report = self.settle(again, 20)
+        self.assertTrue(report["released"])
+        self.assertEqual(report["incidents"], ["slacker"])
+        supervised = self.dump()
+        self.assertEqual(len(supervised["correlations"]), 1)
+        self.assertTrue(supervised["stalls"])
+        self.assertGreater(len(supervised["escalations"]), len(before["escalations"]))
+        self.assertEqual(again.host.router.show(1)["state"], state)
 
     def test_one_sweep_watches_leads_and_beats_each_despite_the_other(self):
         runner = self.claimed()
@@ -814,10 +1380,16 @@ class IncidentTest(RunFixture):
         for child in children:
             child.wait(10)
         again = self.start()
+        self.assertEqual(self.settle(again)["incidents"], [])  # not yet released
+        self.assertFalse(os.path.exists(os.path.join(self.state, "incidents.json")))
+        replacements = self.both(again)
         self.assertEqual(self.settle(again)["incidents"], ["slacker"])
         first = self.incidents()
         again.close()
+        for child in replacements:
+            child.wait(10)
         third = self.start()
+        self.both(third)
         self.settle(third)
         self.assertEqual(self.incidents(), first)
         (item,) = first.values()
@@ -947,6 +1519,262 @@ class RunManifestTest(RunFixture):
         os.chmod(os.path.dirname(self.reviews), 0o2750)
         self.write("handoff.key", "short", 0o600)
         self.refused("unsafe-token", lambda: run.check_run(manifest, config, self.system))
+
+
+class ReadyTest(RunFixture):
+    def check(self, runner=None):
+        """The one-shot check on its own thread, while `runner` serves here."""
+        manifest, path = self.manifest(), self.run_path()
+        result = {}
+
+        def ask():
+            try:
+                result["roles"] = run.check_ready(
+                    manifest, path, self.system, procs=Procs(self.system.served)
+                )
+            except Denied as denial:
+                result["reason"] = denial.reason
+
+        thread = threading.Thread(target=ask)
+        thread.start()
+        end = time.monotonic() + 30
+        while thread.is_alive() and time.monotonic() < end:
+            if runner is None:
+                thread.join(0.05)
+            else:
+                runner.serve(0.05)
+        thread.join(1)
+        self.assertFalse(thread.is_alive())
+        return result.get("roles") or result["reason"]
+
+    def ready_socket(self):
+        return os.path.join(os.path.dirname(self.socket), "ready.sock")
+
+    def readiness(self, runner):
+        return runner.host.broker._RoutingBroker__ready
+
+    def test_cold_startup(self):
+        self.assertEqual(self.check(), "broker-unavailable")
+        runner = self.start()
+        self.assertEqual(os.stat(self.ready_socket()).st_mode & 0o777, 0o600)
+        self.system.ready_timeout = 2
+        self.assertEqual(self.check(runner), "initializing-timeout")
+        self.role("lead")
+        self.ready(runner, "lead")
+        self.assertEqual(self.check(runner), "initializing-timeout")  # one of two
+        self.role("slacker")
+        self.ready(runner, "lead", "slacker")
+        self.assertEqual(self.check(runner), ["lead", "slacker"])
+        runner.close()
+        self.assertFalse(os.path.exists(self.ready_socket()))
+
+    def test_one_check_waits_for_a_delayed_start(self):
+        runner = self.start()
+        manifest, path = self.manifest(), self.run_path()
+        asked, result = [], {}
+        answer = runner._answer_ready
+
+        def counted():
+            asked.append(1)
+            answer()
+
+        runner._answer_ready = counted
+
+        def ask():
+            try:
+                result["roles"] = run.check_ready(
+                    manifest, path, self.system, procs=Procs(self.system.served)
+                )
+            except Denied as denial:
+                result["reason"] = denial.reason
+
+        thread = threading.Thread(target=ask)
+        thread.start()
+        waiting = ["lead", "slacker"]
+        end = time.monotonic() + 30
+        while thread.is_alive() and time.monotonic() < end:
+            runner.tick()
+            runner.serve(0.05)
+            # Each role starts only after the check has already been told to wait.
+            if waiting and len(asked) > 2 - len(waiting):
+                self.role(waiting.pop(0))
+        thread.join(1)
+        self.assertEqual(result, {"roles": ["lead", "slacker"]})
+        self.assertGreater(len(asked), 1)
+
+    def test_a_role_lost_during_startup_is_not_waited_for(self):
+        runner = self.start()
+        lead = self.role("lead")
+        self.ready(runner, "lead")
+        lead.kill()
+        lead.wait()
+        self.assertEqual(self.check(runner), "not-ready")
+
+    def test_checking_changes_nothing(self):
+        runner = self.start()
+        self.both(runner)
+        self.settle(runner)
+        runner.launcher.spawn = lambda *a, **k: self.fail("the broker spawned")
+        before = self.rows(), self.turns("lead"), self.turns("slacker")
+        files = sorted(os.listdir(self.state))
+        for _ in range(2):
+            self.assertEqual(self.check(runner), ["lead", "slacker"])
+        self.assertEqual(
+            (self.rows(), self.turns("lead"), self.turns("slacker")), before
+        )
+        self.assertEqual(sorted(os.listdir(self.state)), files)
+        self.assertEqual(os.listdir(self.system.evidence_dir), [])
+        self.assertEqual(len(self.children), 2)
+
+    def test_expired_readiness(self):
+        runner = self.start()
+        self.both(runner)
+        self.settle(runner)
+        self.readiness(runner)["slacker"]["expires"] = 0
+        self.assertEqual(self.check(runner), "not-ready")
+        self.assertNotIn("slacker", self.readiness(runner))
+
+    def test_rebound_readiness(self):
+        runner = self.start()
+        self.both(runner)
+        self.settle(runner)
+        identity = runner.host.identity
+        process = identity.current("lead")
+        identity.unbind("lead")
+        identity.bind("lead", UID, process, 60)  # the same process, bound anew
+        self.assertEqual(self.check(runner), "not-ready")
+
+    def test_a_stale_thread_binding(self):
+        runner = self.start()
+        self.both(runner)
+        thread, process = runner.waker.sessions["lead"]
+        runner.waker.sessions["lead"] = (thread, {**process, "start": 1})
+        self.assertEqual(self.check(runner), "not-ready")
+
+    def test_a_replaced_role(self):
+        runner = self.start()
+        lead, _ = self.both(runner)
+        name = "agent-role@lead.service"
+        self.system.units[name] = ("active", lead.pid + 1, INVOKED)
+        self.assertEqual(self.check(runner), "stale-role")
+        self.system.units[name] = ("inactive", 0, "")
+        self.assertEqual(self.check(runner), "service-not-active")
+        del self.system.units[name]
+        lead.kill()
+        lead.wait()
+        self.assertEqual(self.check(runner), "not-ready")
+
+    def test_another_broker_process_or_invocation(self):
+        runner = self.start()
+        self.both(runner)
+        for unit, reason in (
+            (("active", os.getpid() + 1, INVOKED), "not-the-broker-service"),
+            (("active", os.getpid(), "b" * 32), "stale-invocation"),
+            (("activating", os.getpid(), INVOKED), "service-not-active"),
+        ):
+            with self.subTest(reason=reason):
+                self.system.units[run.BROKER_SERVICE] = unit
+                self.assertEqual(self.check(runner), reason)
+
+    def test_a_broker_restarted_during_the_check(self):
+        runner = self.start()
+        self.both(runner)
+        answers = [INVOKED, "b" * 32]
+        real = self.system.service
+
+        def service(name, timeout):
+            if name == run.BROKER_SERVICE:
+                return "active", os.getpid(), answers.pop(0)
+            return real(name, timeout)
+
+        self.system.service = service
+        self.assertEqual(self.check(runner), "broker-replaced")
+
+    def test_a_silent_broker_times_out(self):
+        self.start()  # listening, and never served
+        self.system.ready_timeout = 0.2
+        self.assertEqual(self.check(), "timeout")
+
+    def test_replayed_duplicate_and_unknown_replies(self):
+        self.system.ready_timeout = 5
+        listener = listen(self.ready_socket(), 0o600)
+        self.addCleanup(listener.close)
+        listener.settimeout(10)
+
+        def answered(reply):
+            def serve():
+                connection, _ = listener.accept()
+                with connection:
+                    asked = json.loads(connection.recv(4096))
+                    connection.sendall(reply(asked["nonce"]))
+
+            thread = threading.Thread(target=serve)
+            thread.start()
+            try:
+                return self.check()
+            finally:
+                thread.join(15)
+
+        def line(value):
+            return (json.dumps(value) + "\n").encode()
+
+        def good(nonce, roles):
+            return {"ok": True, "nonce": nonce, "invocation": INVOKED, "roles": roles}
+
+        boot = Processes().boot_id()
+        entry = {"boot": boot, "pid": os.getpid(), "start": 1, "thread": "t"}
+        cases = (
+            (lambda n: line(good("0" * 64, {})), "stale-reply"),
+            (lambda n: line(good(n, {"lead": entry})), "role-inventory"),
+            (
+                lambda n: line(good(n, {"lead": entry, "slacker": entry})),
+                "duplicate-role",
+            ),
+            (
+                lambda n: line(good(n, {})).replace(b'"ok"', b'"ok": false, "ok"'),
+                "bad-ready-message",
+            ),
+            (lambda n: line(good(n, {})) * 2, "bad-ready-message"),
+            (lambda n: b"", "broker-unavailable"),
+            # The listener answers once, so any retry here would be a timeout.
+            (lambda n: line({"ok": False, "nonce": n}), "not-ready"),
+            (
+                lambda n: line({"ok": False, "nonce": n, "state": "initializing"}),
+                "bad-ready-message",
+            ),
+            (
+                lambda n: line(
+                    {
+                        "ok": False,
+                        "nonce": n,
+                        "invocation": "b" * 32,
+                        "state": "initializing",
+                    }
+                ),
+                "stale-invocation",
+            ),
+        )
+        for reply, reason in cases:
+            with self.subTest(reason=reason):
+                self.assertEqual(answered(reply), reason)
+
+
+class NotifyTest(unittest.TestCase):
+    def test_ready_is_sent_to_the_notify_socket(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "notify")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
+                server.bind(path)
+                server.settimeout(5)
+                with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": path}):
+                    run.notify_ready()
+                self.assertEqual(server.recv(64), b"READY=1")
+
+    def test_an_unusable_notify_socket_is_not_ignored(self):
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "relative"}):
+            self.assertRaises(Denied, run.notify_ready)
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "/nonexistent/notify"}):
+            self.assertRaises(OSError, run.notify_ready)
 
 
 class Bridge:
