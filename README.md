@@ -193,7 +193,8 @@ Check each against a disposable Core before relying on the manager.
 
 ## Pilot service (isolated fixtures only)
 
-`service.py`, `wake.py` and `Observer.export` are not wired to the CLI or to any unit.
+`service.py`, `wake.py` and `Observer.export` are not wired to the CLI or to any
+unit; only the runtime above uses `Host` and `Observer.export`.
 
 - `Observer.export` writes `agent_supervisor_` metrics: `live` (1 running, 0 confirmed exit,
   -1 identity unknown), `valid`, `observer_timestamp_seconds`, `sweep_age_seconds`, and
@@ -247,6 +248,70 @@ Check each against a disposable Core before relying on the manager.
   (`identity.current(name)`). It wakes nothing while another process holds the name.
 - `hc` sends are unsupported. `CodexAppServerWake` is a disabled candidate.
 - The host must call `pump`, `deliver_returns` and `export`. Nothing schedules them.
+
+## Runtime: run (not activated)
+
+`--run` serves fixed role units from the unprivileged broker. Its service
+contract, evidence issuer, limits and package inventory are in
+[docs/RUN.md](docs/RUN.md).
+
+## Runtime: check and shadow (not activated)
+
+```sh
+PYTHONPATH=<this>:<routing> python3 -B -m agent_lifecycle.runtime --check
+PYTHONPATH=<this>:<routing> python3 -B -m agent_lifecycle.runtime --shadow --interval 10
+```
+
+`--manifest` defaults to `/etc/agent-lifecycle/runtime.json`; `--interval` is 1
+to 30 seconds. It runs only as the unprivileged `agent-broker` named by
+`broker_uid`. It refuses root and any inheritable, permitted, effective or
+ambient capability. Exit 0 is a clean check or stop, 2 a refusal.
+
+`--check` writes and starts nothing. `--shadow` assembles `Host` and publishes
+the metrics. It starts no process, enrolls and registers nobody, dispatches
+nothing, returns nothing and replaces nothing. It reports which returns are still
+owed. On an empty `state_dir`, `Host` creates its empty databases. The scripted
+launcher tests are separate; neither mode uses `Launcher`.
+
+```json
+{"version": 1,
+ "broker_uid": 2000,
+ "state_dir": "/var/lib/agent-broker/state",
+ "export_dir": "/run/agent-metrics-feed",
+ "export_gid": 2100,
+ "routing_bindings": "/etc/routing/bindings.json",
+ "teams": {"ops": {"lead": "lead", "workers": ["slacker"],
+                   "token_file": "/var/lib/agent-broker/ops.token"}},
+ "roles": {"slacker": {"uid": 2001}}}
+```
+
+- The manifest, the routing bindings and every directory above them are root's,
+  writable by nobody else, and readable by the broker.
+- `state_dir` (0700) and each token file (0600) are the broker's. Only root or
+  the broker can change what is above them.
+- Role uids are unique, not root and not the broker. Each is in exactly one team.
+- `export_dir` is `agent-broker:agent-metrics`, mode exactly 2750. The broker
+  need not be in `agent-metrics`, and that group must not be its own. Only the
+  metrics reader joins it. `metrics.prom` inherits the group, is checked for it,
+  and is replaced atomically at 0640. It needs no privilege. Because `/run` is
+  emptied at boot, provision it, for example with tmpfiles.d:
+  `d /run/agent-metrics-feed 2750 agent-broker agent-metrics -`.
+  Do not `chmod` it as the broker: that can silently drop the setgid bit.
+
+`metrics.prom` is Prometheus text, seven `agent_supervisor_` gauges. `generation`
+is fixed for one runtime instance and rises across instances (it is seeded from
+the observer's clock). `sequence` counts that instance's sweeps and restarts with
+it. Both and `last_success_timestamp_seconds` are -1 until the observer has first
+seen progress advance, on the second sweep. After a restart they keep the
+previous instance's values until the new one's second sweep. The observer shares the runtime's process:
+if it stops, the file stays as it was, so the monitor must age
+`observer_timestamp_seconds` against its own clock. No HTTP server is included.
+The metrics say nothing about any agent role.
+
+`tests/test_runtime.py` simulates root ownership. The opt-in
+`run_pickup_proof tests.test_broker_feed` uses real uids: root refusal, an
+unprivileged broker, no child processes, restart, and the reader and an agent
+under their own uids.
 
 ## Install (operator's decision)
 

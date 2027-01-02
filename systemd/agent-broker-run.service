@@ -1,0 +1,18 @@
+[Unit]
+Description=Agent broker, explicit run mode
+# Install instead of the shadow unit, never beside it: they share one database.
+
+[Service]
+Type=exec
+User=agent-broker
+Group=agent-broker
+# The promoted private tree: this package, routing and the bridge's two
+# broker-side modules, readable by agent-broker and writable by root only.
+Environment=PYTHONPATH=/opt/agent-broker-private/current
+# Held for the runtime's life, against a promotion, which takes it exclusively.
+ExecStart=/usr/bin/flock --shared --nonblock --no-fork /opt/agent-pairs/.lock /usr/bin/python3 -B -s -m agent_lifecycle.runtime --run --manifest /etc/agent-lifecycle/runtime.json --run-manifest /etc/agent-lifecycle/run.json
+Restart=no
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

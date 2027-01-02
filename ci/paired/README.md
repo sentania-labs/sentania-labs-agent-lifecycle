@@ -1,7 +1,7 @@
 # Paired routing snapshot
 
 `routing/` contains the exact six modules shipped from the reviewed
-`agent-routing` commit `e9a0a433a44fe25b4547dafc542dab53a1103ba6`. The module
+`agent-routing` commit `cb3e09feee713e5ad3ffffccd3f9e90fb15bbbd8`. The module
 bytes are pinned by `SHA256SUMS` and `REVISION` pins the source revision.
 `verify.py` checks both and rejects missing, extra, altered or non-regular
 entries in `routing/`.

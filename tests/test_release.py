@@ -94,7 +94,7 @@ class ProducerTest(Fixture):
         # The fixtures copy only listed files, so they cannot notice a stale list.
         found = {p.relative_to(REPO).as_posix() for p in (REPO / release.PACKAGE).rglob("*.py")}
         self.assertEqual(found, set(release.SOURCES))
-        self.assertEqual(len(found), 16)
+        self.assertEqual(len(found), 22)
 
     def test_each_missing_module(self):
         for name in release.SOURCES:

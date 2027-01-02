@@ -15,13 +15,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PAIRED = REPO / "ci" / "paired"
-COMMIT = "e9a0a433a44fe25b4547dafc542dab53a1103ba6"
+COMMIT = "cb3e09feee713e5ad3ffffccd3f9e90fb15bbbd8"
 EXPECTED = {
     "__init__.py": "0162ee1a2f611e7aa388afe7da8e3a9cdfe0f5b3ce09dc975c06209276b47941",
     "__main__.py": "13a1a5b340cdcfc1902b62be90e508c7c71886000d5bf087e7854aadf09fb35e",
     "bindings.py": "b3830a17dd496b8e4a0f49238ab6f140be8a02b4b9698b6cd1c231a40e09ed91",
     "cli.py": "f26c403ac8dcb4f1eba23112243fcf689be085b477d54ffec440a26336293614",
-    "commitments.py": "84e557ee5349e8da900a56d63db1646a526e750c3749257721d3ca4f8d5cfb29",
+    "commitments.py": "f626b33bb5848a42d8cccbc170856fb0cc73cda172aaa5735571fdf6dcd023f0",
     "store.py": "751781587c16dbee1b0ae85e727d2f3b187ec45fb6e84a9e8215b7968c4fa08c",
 }
 

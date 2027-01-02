@@ -428,7 +428,10 @@ class RoutingBroker:
         incidents = []
         for row in self.__routed("lead_incidents", self.__tokens[name]):
             identifier = _shaped(row["incident_id"], IDENTIFIER)
-            if identifier is None or row["role"] not in roles:
+            # Another role's row is shown only to its designated coordinator.
+            if identifier is None or (
+                row["role"] not in roles and row.get("coordinating") is not True
+            ):
                 continue
             incidents.append(
                 {

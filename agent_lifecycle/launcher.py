@@ -20,6 +20,7 @@ by a scripted stand-in (tests/scripted_app_server.py).
 """
 
 import json
+import math
 import os
 import select
 import socket
@@ -30,7 +31,7 @@ import time
 
 from .service import Peer
 from .supervision import Denied
-from .tools import NAMES, READY_TEXT, SPECS, CallLedger
+from .tools import READY_TEXT, SPECS, CallLedger
 from .wake import Refused
 
 STATE = "launches.json"
@@ -44,12 +45,35 @@ class ChannelError(Exception):
     """The server may have acted on what was written."""
 
 
-class AppServerChannel:
-    """JSON lines over the socket pair. The caller holds the role's gate."""
+class Remote:
+    """A process another supervisor started. It can be observed, never signalled."""
 
-    def __init__(self, sock, child, process, timeout, writer=None, binding=None):
+    def __init__(self, procs, process):
+        self.procs = procs
+        self.process = process
+        self.pid = process["pid"]
+
+    def poll(self):
+        """None unless it is proven gone."""
+        return 0 if self.procs.alive(self.process) is False else None
+
+    def kill(self):
+        pass  # closing its channel ends a stdio server's input
+
+    def wait(self):
+        pass
+
+
+class AppServerChannel:
+    """JSON lines over one socket. The caller holds the role's gate."""
+
+    def __init__(
+        self, sock, child, process, timeout, writer=None, binding=None, specs=SPECS
+    ):
         """`writer` is the (pid, uid) every byte must come from; with it, tools."""
         sock.setblocking(False)
+        self.specs = specs
+        self.names = tuple(spec["name"] for spec in specs)
         self.writer = writer
         self.binding = binding  # () -> the live, in-lease registration or None
         self.granted = None  # (turn id, registration it was started under)
@@ -190,7 +214,7 @@ class AppServerChannel:
                 self.writer is not None
                 and method == "item/tool/call"
                 and params.get("namespace") is None
-                and params.get("tool") in tuple(NAMES)
+                and params.get("tool") in self.names
             ):
                 if len(self.calls) >= QUEUE_LIMIT:
                     self.broken = True
@@ -266,7 +290,7 @@ class AppServerChannel:
         thread_options = {"cwd": cwd, "approvalPolicy": approval, "sandbox": sandbox}
         if self.writer is not None:
             client["capabilities"] = {"experimentalApi": True}
-            thread_options["dynamicTools"] = list(SPECS)
+            thread_options["dynamicTools"] = list(self.specs)
         hello = self.request("initialize", client)
         product = str(hello.get("userAgent", "")).split(" ")[0]
         if product.partition("/")[2] != version:
@@ -327,8 +351,17 @@ class Launcher:
 
     atomic_guard = True
 
-    def __init__(self, procs, version, spawn=subprocess.Popen, timeout=30, tools=False):
+    def __init__(
+        self,
+        procs,
+        version,
+        spawn=subprocess.Popen,
+        timeout=30,
+        tools=False,
+        specs=SPECS,
+    ):
         self.tools = tools is True
+        self.specs = specs
         self.service = None
         self.ledger = None
         self.procs = procs
@@ -449,33 +482,78 @@ class Launcher:
                     self._discard(child, ours)
                     self._record(role, pending=False)
                     raise
+            return self._open_channel(
+                role, uid, ours, child, process, records, ttl, cwd, approval, sandbox
+            )
+
+    def adopt(self, role, uid, sock, process, cwd, approval, sandbox):
+        """Take the one connection of a role's own service. Nothing is spawned.
+
+        The caller has authenticated `process` from the kernel. The socket is
+        closed on any refusal. The binding lasts as long as the caller keeps the
+        channel: it unbinds once the channel breaks or the process ends.
+        """
+        identity = self.host.identity
+        with identity.guard(role):
             try:
-                writer = None
-                if self.tools:
-                    writer = (child.pid, self.procs.credential_uid(child.pid, uid))
-                channel = AppServerChannel(
-                    ours,
-                    child,
-                    process,
-                    self.timeout,
-                    writer,
-                    lambda: identity.registration(role),
-                )
-                channel.uid = uid
-                channel.draft = records.get(role, {}).get("draft", "")
-                channel.open(self.pinned, cwd, approval, sandbox)
-                identity.bind(role, uid, process, ttl)
-                if self.host.waker is not None:
-                    self.host.waker.bind(role, channel.thread, identity.current(role))
+                if uid in (0, os.getuid()):
+                    raise Denied("shared-uid")
+                if self.tools and self.service is None:
+                    raise Denied("no-service")
+                with self._reserve:
+                    records = self._records()
+                    self._available(records, role, uid)
+                    self._record(role, process=process, uid=uid, pending=False)
             except BaseException:
-                identity.unbind(role)
-                self._discard(child, ours)
+                sock.close()
                 raise
-            old = self.channels.pop(role, None)
-            if old is not None:
-                old.close()
-            self.channels[role] = channel
-            return channel.thread
+            child = Remote(self.procs, process)
+            return self._open_channel(
+                role,
+                uid,
+                sock,
+                child,
+                process,
+                records,
+                math.inf,
+                cwd,
+                approval,
+                sandbox,
+            )
+
+    def _open_channel(
+        self, role, uid, sock, child, process, records, ttl, cwd, approval, sandbox
+    ):
+        """The caller holds the role's gate and has recorded the process."""
+        identity = self.host.identity
+        try:
+            writer = None
+            if self.tools:
+                writer = (child.pid, self.procs.credential_uid(child.pid, uid))
+            channel = AppServerChannel(
+                sock,
+                child,
+                process,
+                self.timeout,
+                writer,
+                lambda: identity.registration(role),
+                self.specs,
+            )
+            channel.uid = uid
+            channel.draft = records.get(role, {}).get("draft", "")
+            channel.open(self.pinned, cwd, approval, sandbox)
+            identity.bind(role, uid, process, ttl)
+            if self.host.waker is not None:
+                self.host.waker.bind(role, channel.thread, identity.current(role))
+        except BaseException:
+            identity.unbind(role)
+            self._discard(child, sock)
+            raise
+        old = self.channels.pop(role, None)
+        if old is not None:
+            old.close()
+        self.channels[role] = channel
+        return channel.thread
 
     def _available(self, records, role, uid):
         for name, record in records.items():
@@ -597,6 +675,10 @@ class Launcher:
                 or not 0 <= attempt < 2**63
             ):
                 return refused("bad-request")
+        # Some of the arguments are written down below: a service may refuse first.
+        screen = getattr(self.service, "screen", None)
+        if screen and not screen(tool, args, role):
+            return refused("bad-request")
         why = self.ledger.claim(
             role, channel.process, thread, turn, call, tool, incident, attempt
         )
@@ -620,6 +702,28 @@ class Launcher:
 
         sent, duplicate, deferred, uncertain or unsupported.
         """
+        return self._once(
+            role,
+            READY_TEXT,
+            lambda process, binding: self.ledger.announced(role, process, binding),
+            lambda process, binding, status: self.ledger.announce(
+                role, process, binding, status
+            ),
+        )
+
+    def ask(self, role, key, text):
+        """One turn saying `text`, once per process and `key`. Answers as announce.
+
+        `text` is the host's own wording. An uncertain send is never repeated.
+        """
+        return self._once(
+            role,
+            text,
+            lambda process, binding: self.ledger.asked(role, process, key),
+            lambda process, binding, status: self.ledger.ask(role, process, key, status),
+        )
+
+    def _once(self, role, text, read, write):
         identity = self.host.identity
         with identity.guard(role):
             channel = self.channels.get(role)
@@ -628,8 +732,8 @@ class Launcher:
             binding = identity.registration(role)
             if self._stale(role, channel, binding):
                 return "unsupported"
-            key = (role, channel.process, binding)
-            before = self.ledger.announced(*key)
+            key = (channel.process, binding)
+            before = read(*key)
             if before:
                 return "duplicate" if before == "done" else "uncertain"
             state = channel.state()
@@ -641,18 +745,18 @@ class Launcher:
                 or state["activeTurnId"] is not None
             ):
                 return "deferred"
-            self.ledger.announce(*key, "executing")
+            write(*key, "executing")
             if self._stale(role, channel, binding):  # the claim takes time
-                self.ledger.announce(*key, None)
+                write(*key, None)
                 return "unsupported"
             try:
-                channel.turn_start(READY_TEXT, state)
+                channel.turn_start(text, state)
             except Refused:
-                self.ledger.announce(*key, None)
+                write(*key, None)
                 return "deferred"
             except Exception:
                 return "uncertain"
-            self.ledger.announce(*key, "done")
+            write(*key, "done")
             return "sent"
 
     def recheck(self):

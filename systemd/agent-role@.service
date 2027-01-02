@@ -1,0 +1,28 @@
+[Unit]
+Description=Agent role %i (app-server served by the broker)
+Requisite=agent-broker-run.service
+After=agent-broker-run.service
+# Only instances root has enabled. Role users have their own namespace, so no
+# instance name can reach agent-broker, agent-metrics or another service user.
+AssertPathExists=/etc/agent-lifecycle/roles/%i.enabled
+
+[Service]
+Type=exec
+User=agent-role-%i
+Group=agent-role-%i
+SupplementaryGroups=agent-roles
+Slice=system.slice
+WorkingDirectory=/var/lib/agent-roles/%i
+Environment=HOME=/var/lib/agent-roles/%i
+Environment=CODEX_HOME=/var/lib/agent-roles/%i/codex
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# role.py is a root-owned copy from the verified release. The program must be the
+# native codex binary: a wrapper's child would fail the per-message pid check.
+ExecStart=/usr/bin/python3 -ISB /opt/agent-role/role.py /run/agent-broker-roles/roles.sock /usr/local/bin/codex app-server
+StandardError=null
+# Nothing restarts or replaces a role. An operator starts it.
+Restart=no
+KillMode=control-group
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=

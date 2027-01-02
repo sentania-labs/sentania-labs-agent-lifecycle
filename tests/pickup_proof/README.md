@@ -91,7 +91,12 @@ run_pickup_proof tests.test_isolated_pickup.BrokerIsolationProof   # no codex ne
 run_pickup_proof tests.test_isolated_pickup.HarnessTurnProof
 run_pickup_proof tests.test_three_uid
 run_pickup_proof tests.test_native_pickup
+run_pickup_proof tests.test_broker_feed     # no codex needed
 ```
+
+`tests.test_broker_feed` runs `agent_lifecycle.runtime` as uid 64101 with no
+capability, refuses it as root, and reads its metrics as uid 64103 in a
+dedicated group while uid 64102 is denied. Its fixtures live under `/proof`.
 
 For the isolation proof alone, leave `bin` out of the `tar` list.
 

@@ -312,6 +312,16 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(self.launcher.recheck(), {"assign:1": "stale"})
         self.assertEqual(self.turns(), 1)
 
+    def test_a_prompt_nobody_asked_for_is_held(self):
+        self.launch(mode="early-prompt")
+        deadline = time.monotonic() + 5
+        while not self.launcher.held_prompts("lead") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.launcher.held_prompts("lead"))
+        self.assertEqual(self.wake(), "deferred")
+        self.assertEqual(self.turns(), 0)
+        self.assertFalse([m for m in self.received() if "method" not in m])
+
     def test_other_versions_are_refused(self):
         self.launcher.pinned = "0.181.0"
         with self.assertRaises(Denied) as caught:

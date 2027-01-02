@@ -201,8 +201,11 @@ class Observer:
         success = int(self.progressed.timestamp())
         self.validated = [record[0], generation, record[1], success]
 
-    def export(self, sample, path):
+    def export(self, sample, path, gid=None):
         """Numeric metrics for the sample just checked, replaced atomically.
+
+        The file is 0600, or 0640 when `gid` names a reader group. The group must
+        already be inherited from a setgid directory: it is checked, never set.
 
         live is 1 running, 0 confirmed exit, -1 identity unknown. -1 also marks a
         value that has never been validated. The monitor must age
@@ -222,11 +225,19 @@ class Observer:
         text = "".join(f"agent_supervisor_{k} {v}\n" for k, v in values.items())
         temporary = f"{path}.{uuid.uuid4().hex}.tmp"
         fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="ascii") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                if gid is not None:  # checked first: no other group may ever read it
+                    if os.fstat(handle.fileno()).st_gid != gid:
+                        raise OSError("the feed group was not inherited")
+                    os.fchmod(handle.fileno(), 0o640)
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            os.unlink(temporary)
+            raise
 
 
 def evaluate(sample, now_utc):

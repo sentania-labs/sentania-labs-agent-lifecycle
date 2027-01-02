@@ -64,6 +64,35 @@ class CallLedger:
                 " pid INTEGER, start INTEGER, binding INTEGER, status TEXT,"
                 " PRIMARY KEY (role, boot, pid, start, binding))"
             )
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS asks (role TEXT, boot TEXT, pid INTEGER,"
+                " start INTEGER, key TEXT, status TEXT,"
+                " PRIMARY KEY (role, boot, pid, start, key))"
+            )
+
+    def asked(self, role, process, key):
+        """None, 'executing' (uncertain) or 'done'."""
+        row = self.db.execute(
+            "SELECT status FROM asks WHERE role=? AND boot=? AND pid=? AND start=?"
+            " AND key=?",
+            (*self._process(role, process), key),
+        ).fetchone()
+        return row and row[0]
+
+    def ask(self, role, process, key, status):
+        """As announce, for one named request to this process."""
+        row = (*self._process(role, process), key)
+        with self.db:
+            if status is None:
+                self.db.execute(
+                    "DELETE FROM asks WHERE role=? AND boot=? AND pid=? AND start=?"
+                    " AND key=?",
+                    row,
+                )
+            else:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO asks VALUES (?,?,?,?,?,?)", (*row, status)
+                )
 
     @staticmethod
     def _process(role, process):

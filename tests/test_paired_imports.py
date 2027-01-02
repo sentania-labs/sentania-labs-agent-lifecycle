@@ -20,7 +20,9 @@ ROUTING = os.environ.get("ROUTING_DIR")
 ROUTING_MODULES = ("__init__", "__main__", "bindings", "cli", "commitments", "store")
 # What lifecycle takes from routing. A change here is a change to the pair.
 EXPECTED = {
+    ("routing", "BindingUnavailable"),
     ("routing", "Fenced"),
+    ("routing", "FileBindings"),
     ("routing", "NotDelivered"),
     ("routing", "Router"),
     ("routing.commitments", "CommitmentRouter"),
